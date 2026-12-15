@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+import shlex
 from typing import TYPE_CHECKING
 
 from pubanon import (
@@ -58,10 +59,9 @@ def _delete_publication(ctx: _context.ProjectContext, args: argparse.Namespace) 
     entry = _history.select_publication(
         ctx.paths, ctx.project.name, args.selector, include_deleted=True
     )
-    lines = _history.delete_guidance(ctx.paths, ctx.project, entry)
-    fields([(label, value) for label, _, value in (line.partition(': ') for line in lines[:2])])
-    for line in lines[2:]:
-        print(line)
+    fields(_history.delete_guidance(ctx.paths, ctx.project, entry))
+    print('Delete this local snapshot entry, review copy, and source recovery information.')
+    print('GitHub and source working directories are unchanged.')
     cleanup = _history.source_cleanup_guidance(ctx.project, entry)
     label = ', '.join(entry.tags) or entry.commit[:12]
     if not args.yes and not confirm(f'Delete local snapshot {label}?'):
@@ -117,7 +117,10 @@ def _history_entry(
         and candidate.state == _records.STATE_UNKNOWN_OUTCOME
     )
     snapshot = display_commit(entry.commit)
-    state = 'published' if pending else 'superseded' if entry.replaced else 'published'
+    if entry.withdrawn_by is not None:
+        state = 'withdrawn'
+    else:
+        state = 'superseded' if entry.replaced and not pending else 'published'
     published = display_time(entry.record.confirmed_at) if entry.record is not None else '-'
     details: list[str | tuple[str, str]] = []
     if pending:
@@ -194,7 +197,7 @@ def _pending_history(
                 [
                     '',
                     ('Snapshot', snapshot),
-                    ('Operation', 'replacement' if record.replaces else 'new'),
+                    ('Operation', _reports.snapshot_operation(record)),
                 ]
             )
             if source is not None:
@@ -238,18 +241,28 @@ def _selected_prepared(
         return None
     if selector == 'prepared':
         return candidate
-    tip = candidate.tip or candidate.commit
-    if (
-        selector
-        and all(character in '0123456789abcdefABCDEF' for character in selector)
-        and (tip.startswith(selector.lower()) or candidate.commit.startswith(selector.lower()))
-        and not any(
-            entry.commit.startswith(selector.lower())
-            for entry in _history.publications(paths, name)
+    prefix = selector.lower()
+    prepared = {oid for oid in (candidate.commit, candidate.tip) if oid and oid.startswith(prefix)}
+    if not prefix or not prepared:
+        return None
+    published = {
+        entry.commit
+        for entry in _history.publications(paths, name)
+        if entry.commit.startswith(prefix)
+    }
+    matches = prepared | published
+    if published and len(matches) > 1:
+        choices = [
+            *(f'{oid} (prepared)' for oid in sorted(prepared - published)),
+            *(f'{oid} (prepared and published)' for oid in sorted(prepared & published)),
+            *(f'{oid} (published)' for oid in sorted(published - prepared)),
+        ]
+        raise PubanonError(
+            'ambiguous snapshot selector',
+            fact='\n'.join(choices),
+            recovery='use pubanon show prepared or a longer published commit prefix',
         )
-    ):
-        return candidate
-    return None
+    return None if published else candidate
 
 
 def _show_history_table(
@@ -269,7 +282,7 @@ def _show_history_table(
             'success'
             if state == 'published'
             else 'note'
-            if state in {'prepared', 'superseded'}
+            if state in {'prepared', 'superseded', 'withdrawn'}
             else 'warning'
         )
         print(
@@ -292,11 +305,13 @@ def _show_history_table(
     fields(detail_rows)
 
 
-def _show_source_lines(lines: Sequence[str], rows: list[tuple[str, str]]) -> None:
+def _show_source_lines(lines: Sequence[str]) -> None:
     """Align source recovery fields while preserving complete runnable commands."""
+    rows: list[tuple[str, str]] = []
     for line in lines:
         if line.startswith('git '):
-            label = 'Remove source worktree' if ' worktree remove ' in line else 'View source'
+            action = shlex.split(line)[4]
+            label = 'Remove source worktree' if action == 'remove' else 'View source'
             rows.append((label, style(line, 'choice')))
         else:
             label, separator, value = line.partition(':')
@@ -316,11 +331,16 @@ def _show_publication(
     match: _source.SourceMatches | None = None,
 ) -> None:
     """Show recorded provenance, bounded Git changes, and source recovery advice."""
-    heading('Superseded snapshot' if entry.replaced else 'Published snapshot')
+    if entry.withdrawn_by is not None:
+        heading('Withdrawn snapshot')
+    else:
+        heading('Superseded snapshot' if entry.replaced else 'Published snapshot')
     rows = [
         ('Snapshot commit', display_commit(entry.commit)),
         ('Version', escape(', '.join(entry.tags) or 'untagged')),
     ]
+    if entry.withdrawn_by is not None:
+        rows.append(('Withdrawn by', display_commit(entry.withdrawn_by)))
     record = entry.record
     if record is not None:
         destination = record.destination
@@ -378,12 +398,7 @@ def _show_publication(
     if verbose_enabled():
         fields([*_matching_source_details(match), ('Local store', display_path(store))])
         print()
-    source_rows: list[tuple[str, str]] = []
-    if record and record.source_bookmark and source_lines[0].startswith('Source unavailable:'):
-        source_rows.append(
-            ('Recorded source repository', display_path(record.source_bookmark.source_path))
-        )
-    _show_source_lines(source_lines, source_rows)
+    _show_source_lines(source_lines)
     print()
     next_step(
         f'pubanon inspect --published {display_commit(entry.commit)}'
@@ -394,6 +409,10 @@ def _show_publication(
 
 def command_clean(args: argparse.Namespace) -> None:
     """Preview and remove superseded snapshots and review copies.
+
+    Args:
+        args: Parsed `clean` options for `project`. `yes` approves the
+            previewed removals without prompting.
 
     Raises:
         PubanonError: Configuration or retained history is invalid, or selected
@@ -450,6 +469,11 @@ def command_clean(args: argparse.Namespace) -> None:
 def command_delete(args: argparse.Namespace) -> None:
     """Confirm and delete one selected local snapshot.
 
+    Args:
+        args: Parsed `delete` options for `project`. `selector` names a
+            publication by `latest`, tag or commit prefix. `yes` skips
+            confirmation.
+
     Raises:
         PubanonError: The selection or recovery evidence is invalid, or local
             deletion fails.
@@ -471,6 +495,10 @@ def command_delete(args: argparse.Namespace) -> None:
 def command_discard(args: argparse.Namespace) -> None:
     """Discard one retained snapshot and its review copies.
 
+    Args:
+        args: Parsed `discard` options for `project`. `force` permits
+            abandoning recovery evidence for an interrupted publication.
+
     Raises:
         PubanonError: Recovery evidence forbids discard, or local discard
             cannot finish.
@@ -478,7 +506,9 @@ def command_discard(args: argparse.Namespace) -> None:
     paths = _config.derive_paths(os.environ)
     name = _context.project_name(paths, args.project)
     with _config.project_lock(paths, name):
-        removed = _discard.discard(paths, name, force=args.force)
+        removed = _discard.discard(
+            paths, name, force=args.force, notice=lambda message: output(message, kind='warning')
+        )
         copies = _inspection.inspection_paths(paths, name)
     if removed:
         output('Discarded the prepared snapshot.', kind='success')
@@ -495,6 +525,10 @@ def command_list(args: argparse.Namespace) -> None:
     """List locally known snapshots.
 
     Refresh opted-in local source tags while reading source matches.
+
+    Args:
+        args: Parsed `list` options. An omitted `project` uses the registration
+            for the current directory.
 
     Raises:
         PubanonError: Configuration or local publication history cannot be
@@ -548,6 +582,10 @@ def command_show(args: argparse.Namespace) -> None:
     Refresh opted-in local source tags while reading source matches. A prepared
     snapshot report also writes its complete private file report.
 
+    Args:
+        args: Parsed `show` options for `project`. `selector` is `prepared`,
+            `latest`, a release tag or a commit prefix.
+
     Raises:
         PubanonError: The selection or retained snapshot evidence is invalid or
             unavailable.
@@ -558,6 +596,8 @@ def command_show(args: argparse.Namespace) -> None:
         ctx = _context.load_context(paths, name)
         candidate = _selected_prepared(paths, name, args.selector)
         if candidate is not None:
+            if candidate.replaces is not None and candidate.tip is None:
+                _context.refuse_retained_rewrite(paths, name, candidate)
             heading('Prepared snapshot')
             print(
                 _reports.inspect_report(

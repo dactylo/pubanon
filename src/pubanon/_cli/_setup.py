@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import os
-import sys
 import tomllib
 from dataclasses import replace
 from typing import TYPE_CHECKING
@@ -23,6 +22,7 @@ from pubanon._terminal import (
     escape,
     fields,
     heading,
+    interactive_input,
     next_step,
     output,
     style,
@@ -126,7 +126,7 @@ def _setup_account() -> str:
         except (OperationCanceled, _host.GitHubCliUnavailableError):
             raise
         except PubanonError as error:
-            if not sys.stdin.isatty():
+            if not interactive_input():
                 raise
             print(diagnostic(error))
         decision = ask('Authentication:', choices=['retry', 'login', 'cancel'])
@@ -224,7 +224,31 @@ def _setup_review(
         ]
     )
     for entry_id, term in enumerate(config.sensitive_terms, start=1):
-        print(f'  {entry_id}. {escape(term)}')
+        rendered = escape(term)
+        if term != term.strip():
+            rendered = f'"{rendered}" (surrounding whitespace)'
+        print(f'  {entry_id}. {rendered}')
+
+
+def _setup_term() -> str:
+    """Read and validate one sensitive term."""
+    while True:
+        value = ask('Sensitive term', default='')
+        if not value:
+            output('Enter a sensitive term.', kind='warning')
+            continue
+        if not value.strip():
+            output('A sensitive term cannot be blank or all whitespace.', kind='warning')
+            continue
+        if value != value.strip():
+            output('This term has surrounding whitespace.', kind='warning')
+            choice = ask('Keep it exactly?', choices=['keep', 're-enter'])
+            if choice == 're-enter':
+                continue
+        try:
+            return _config.validate_term(value)
+        except PubanonError as error:
+            print(diagnostic(error))
 
 
 def _setup_term_id(terms: dict[int, str], *, prompt: str = 'Term number') -> int:
@@ -267,8 +291,9 @@ def _setup_edit_exclusions(
                 entry_id = _setup_term_id(dict(enumerate(edited, 1)), prompt=f'{singular} number')
                 edited.pop(entry_id - 1)
             continue
+        answer = ask(singular)
         try:
-            entry = validate(ask(singular))
+            entry = validate(answer)
         except PubanonError as error:
             print(diagnostic(error))
             continue
@@ -298,6 +323,30 @@ def _setup_edit_files(config: _config.GlobalConfig) -> _config.GlobalConfig:
         validate=_config.validate_ignored_file,
     )
     return replace(config, ignored_files=files)
+
+
+def _setup_edit_terms(config: _config.GlobalConfig) -> _config.GlobalConfig:
+    """Display and edit sensitive terms."""
+    terms = dict(enumerate(config.sensitive_terms, start=1))
+    next_id = len(terms) + 1
+    while True:
+        heading(f'Sensitive terms: {len(terms)}')
+        for entry_id, term in terms.items():
+            print(f'  {entry_id}. {escape(term)}')
+        action = ask('Terms:', choices=['add', 'replace', 're[m]ove', 'done'])
+        if action == 'done':
+            return replace(config, sensitive_terms=tuple(terms.values()))
+        if action == 'remove':
+            if len(terms) == 1:
+                output('At least one sensitive term is required.', kind='warning')
+                continue
+            entry_id = _setup_term_id(terms)
+            del terms[entry_id]
+            continue
+        entry_id = next_id if action == 'add' else _setup_term_id(terms)
+        terms[entry_id] = _setup_term()
+        if action == 'add':
+            next_id += 1
 
 
 def _setup_terms_from_scratch() -> tuple[str, ...]:
@@ -338,73 +387,6 @@ def _setup_identity(
             else:
                 break
     return config
-
-
-def _setup_term(config: _config.GlobalConfig) -> str:
-    """Read and validate one sensitive term."""
-    while True:
-        value = ask('Sensitive term', default='')
-        if not value:
-            output('Enter a sensitive term.', kind='warning')
-            continue
-        if not value.strip():
-            output('A sensitive term cannot be blank or all whitespace.', kind='warning')
-            continue
-        if value != value.strip():
-            output('This term has surrounding whitespace.', kind='warning')
-            choice = ask('Keep it exactly?', choices=['keep', 're-enter'])
-            if choice == 're-enter':
-                continue
-        try:
-            _setup_validate(replace(config, sensitive_terms=(value,)))
-        except PubanonError as error:
-            print(diagnostic(error))
-            continue
-        return value
-
-
-def _setup_update_term(
-    config: _config.GlobalConfig,
-    terms: dict[int, str],
-    entry_id: int,
-) -> dict[int, str] | None:
-    """Return entries with one validated term added or replaced."""
-    values = tuple(terms.values())
-    value = _setup_term(replace(config, sensitive_terms=values))
-    candidate = terms.copy()
-    candidate[entry_id] = value
-    try:
-        _setup_validate(replace(config, sensitive_terms=tuple(candidate.values())))
-    except PubanonError as error:
-        print(diagnostic(error))
-        return None
-    return candidate
-
-
-def _setup_edit_terms(config: _config.GlobalConfig) -> _config.GlobalConfig:
-    """Display and edit sensitive terms."""
-    terms = dict(enumerate(config.sensitive_terms, start=1))
-    next_id = len(terms) + 1
-    while True:
-        heading(f'Sensitive terms: {len(terms)}')
-        for entry_id, term in terms.items():
-            print(f'  {entry_id}. {escape(term)}')
-        action = ask('Terms:', choices=['add', 'replace', 're[m]ove', 'done'])
-        if action == 'done':
-            return replace(config, sensitive_terms=tuple(terms.values()))
-        if action == 'remove':
-            if len(terms) == 1:
-                output('At least one sensitive term is required.', kind='warning')
-                continue
-            entry_id = _setup_term_id(terms)
-            del terms[entry_id]
-            continue
-        entry_id = next_id if action == 'add' else _setup_term_id(terms)
-        updated = _setup_update_term(config, terms, entry_id)
-        if updated is not None:
-            terms = updated
-            if action == 'add':
-                next_id += 1
 
 
 def _setup_verify_saved(paths: _config.Paths, config: _config.GlobalConfig) -> None:
@@ -549,7 +531,7 @@ def _setup_locked(paths: _config.Paths, *, edit: bool = False) -> None:
             )
             print('To correct it, run `pubanon setup --edit`.')
             return
-    if not sys.stdin.isatty():
+    if not interactive_input():
         raise PubanonError(
             'setup requires an interactive terminal for missing or edited values',
             recovery='rerun pubanon setup in an interactive terminal',
@@ -588,6 +570,10 @@ def doctor() -> None:
 
 def setup(*, edit: bool = False) -> None:
     """Guide first-run global configuration or verify an existing completed setup.
+
+    Args:
+        edit: Open the interactive editor for saved settings. Editing requires
+            an interactive terminal.
 
     Raises:
         PubanonError: Setup prerequisites, configuration, authentication,

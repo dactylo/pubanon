@@ -23,12 +23,13 @@ from pubanon._errors import OperationCanceled, PubanonError
 from pubanon._snapshots import _source
 from pubanon._terminal import escape, verbose_context
 from tests._permissions import assert_private_mode
-from tests._setup import configure
+from tests._setup import Script, configure
 
 
 def test_adjust_reoffers_unmatched_remainder(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    answers: Script,
 ) -> None:
     source = tmp_path / 'source'
     source.mkdir()
@@ -39,42 +40,20 @@ def test_adjust_reoffers_unmatched_remainder(
         _source.Entry('pkg/a.py', 0o100644, 'blob', b'a'),
         _source.Entry('pkg/b.py', 0o100644, 'blob', b'b'),
     )
-    answers = iter(['c', 'pkg/a.py', 'i', 'i'])  # narrow to one file, then accept rest
-
-    def _answer(_prompt: str) -> str:
-        return next(answers)
-
-    monkeypatch.setattr('builtins.input', _answer)
+    answers(
+        [
+            'c',
+            'pkg/a.py',
+            'i',
+            ('Include these files? [i]nclude / [e]xclude / [c]ustomize / [q]uit: ', 'e'),
+        ]
+    )
     updated = _apply_policy_offers(ctx, snapshot, yes=False)
     membership = _policy.evaluate_membership(
         ['pkg/a.py', 'pkg/b.py'], updated.project.allow, updated.project.deny
     )
-    assert membership.unmatched == []
-
-
-def test_first_policy_pass_owns_new_credential_like_paths(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    source = tmp_path / 'source'
-    source.mkdir()
-    paths, global_config, project = configure(tmp_path, monkeypatch, source)
-    ctx = ProjectContext(paths, global_config, project)
-    snapshot = (
-        _source.Entry('README.md', 0o100644, 'blob', b'public\n'),
-        _source.Entry('sub/KEY.PEM', 0o100644, 'blob', b'k'),
-    )
-    answers = iter(['e'])
-
-    def _answer(_prompt: str) -> str:
-        return next(answers)
-
-    monkeypatch.setattr('builtins.input', _answer)
-    updated = _apply_policy_offers(ctx, snapshot, yes=False)
-    membership = _policy.evaluate_membership(
-        [entry.path for entry in snapshot], updated.project.allow, updated.project.deny
-    )
-    assert _policy.secret_like(membership.allowed, updated.project.secret_exceptions) == []
+    assert membership.allowed == ['pkg/a.py']
+    assert membership.denied == ['pkg/b.py']
 
 
 def test_guided_policy_exposes_nested_internal_groups(
@@ -272,7 +251,8 @@ def test_policy_decision_quit_refuses_run(monkeypatch: pytest.MonkeyPatch) -> No
 
     with pytest.raises(OperationCanceled, match=r'Canceled\.') as error:
         _policy_decision('**', ['README.md'], membership)
-    assert 'Nothing was saved.' in str(error.value)
+    assert 'selection' in str(error.value)
+    assert 'project configuration' in str(error.value)
 
 
 def test_policy_decision_reasks_when_pattern_changes_nothing(
@@ -304,25 +284,27 @@ def test_policy_offers_explain_selection_rules_once_by_default(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    answers: Script,
 ) -> None:
     source = tmp_path / 'source'
     source.mkdir()
     paths, global_config, project = configure(tmp_path, monkeypatch, source)
     ctx = ProjectContext(paths, global_config, project)
-    snapshot = (_source.Entry('KEY.PEM', 0o100644, 'blob', b'key'),)
-
-    def _exclude_decision(_prompt: str) -> str:
-        return 'e'
-
-    monkeypatch.setattr('builtins.input', _exclude_decision)
-
-    updated = _apply_policy_offers(
-        ctx,
-        snapshot,
-        yes=False,
+    snapshot = (
+        _source.Entry('README.md', 0o100644, 'blob', b'public\n'),
+        _source.Entry('KEY.PEM', 0o100644, 'blob', b'key'),
+        _source.Entry('sub/KEY.PEM', 0o100644, 'blob', b'k'),
     )
 
-    assert updated.project.deny == ('KEY.PEM',)
+    answers(['e', 'e'])
+    updated = _apply_policy_offers(ctx, snapshot, yes=False)
+    assert updated.project.deny == ('KEY.PEM', 'sub/KEY.PEM')
+    membership = _policy.evaluate_membership(
+        [entry.path for entry in snapshot], updated.project.allow, updated.project.deny
+    )
+    assert membership.allowed == ['README.md']
+    assert membership.denied == ['KEY.PEM', 'sub/KEY.PEM']
+    assert updated.project.secret_exceptions == ()
     assert capsys.readouterr().out.count('These decisions configure selection rules') == 1
 
 
@@ -372,7 +354,7 @@ def test_policy_offers_yes_names_undecided_paths(
     assert 'without --yes' in (exc_info.value.recovery or '')
 
 
-def test_policy_offers_yes_still_refuses_credential_warning_without_input(
+def test_policy_offers_yes_refuses_credential_warning_without_input(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -419,7 +401,7 @@ def test_selection_review_preserves_saved_choices(
 
     monkeypatch.setattr('builtins.input', _answer)
     if decision == 'quit':
-        with pytest.raises(OperationCanceled):
+        with pytest.raises(OperationCanceled, match='project configuration'):
             _selection.review_selection(ctx, snapshot, yes=False)
     else:
         assert _selection.review_selection(ctx, snapshot, yes=False).project == project

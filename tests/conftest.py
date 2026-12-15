@@ -10,7 +10,9 @@ import pytest
 
 from pubanon import _config, _terminal
 from pubanon._remote import _host
-from tests._git import git_env
+from pubanon._snapshots import _candidate, _source, _store
+from tests._cli import PublishedLine
+from tests._git import git_bytes, git_env
 from tests._setup import Script, configure
 
 _FAKE_GH_SCRIPT = """#!/usr/bin/env python
@@ -125,7 +127,7 @@ def fake_gh(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
         ) -> subprocess.Popen[bytes] | subprocess.Popen[str]:
             command = args[0] if args else kwargs.get('args')
             if isinstance(command, (list, tuple)):
-                parts = cast('Sequence[str]', command)
+                parts = cast('Sequence[object]', command)
                 if parts and parts[0] == 'gh':
                     replacement = [sys.executable, str(executable), *parts[1:]]
                     args = (replacement, *args[1:]) if args else args
@@ -195,3 +197,33 @@ def configured_project(
     source = make_repo(files={'README.md': 'public\n'})
     paths, global_config, project = configure(tmp_path, monkeypatch, source)
     return paths, global_config, project
+
+
+@pytest.fixture
+def published_line(
+    tmp_path: Path, make_repo: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> Callable[..., PublishedLine]:
+    def _build(*versions: str | None) -> PublishedLine:
+        source = make_repo(files={'README.md': 'publication\n'})
+        paths, g, project = configure(tmp_path, monkeypatch, source)
+        store = _store.store_path(paths, project.name)
+        line = PublishedLine(paths, project, store, [])
+        for index, version in enumerate(versions):
+            if index and index == len(versions) - 1:
+                (source / 'later.txt').write_text('only in the last release\n')
+                git_bytes(source, 'add', 'later.txt')
+                git_bytes(source, 'commit', '-qm', 'Add later file')
+            pinned = _source.pin(source, 'HEAD')
+            record = _candidate.build_candidate(
+                paths,
+                g,
+                project,
+                _candidate.CandidateInputs(
+                    _source.read_snapshot(source, pinned.commit), pinned, version, None
+                ),
+            )
+            line.confirm(record)
+            line.commits.append(record.commit)
+        return line
+
+    return _build

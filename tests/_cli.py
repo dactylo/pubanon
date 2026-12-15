@@ -1,7 +1,7 @@
 import json
 import subprocess
 from collections.abc import Callable
-from dataclasses import replace
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast
 
@@ -12,9 +12,18 @@ from pubanon import (
     _config,
 )
 from pubanon._errors import PubanonError
-from pubanon._remote import _ci, _host
-from pubanon._snapshots import _candidate, _discard, _history, _records, _source, _store
-from tests._git import git_env
+from pubanon._remote import _ci, _host, _stage
+from pubanon._snapshots import (
+    _candidate,
+    _discard,
+    _history,
+    _records,
+    _source,
+    _store,
+    _withdrawals,
+)
+from pubanon._snapshots._withdrawal import WithdrawnPublication
+from tests._git import git_bytes, git_env
 from tests._setup import configure
 
 
@@ -31,6 +40,29 @@ class FakeGhResponse(TypedDict):
     stderr: NotRequired[str]
     returncode: NotRequired[int]
     once: NotRequired[bool]
+
+
+def capture_host_budgets(monkeypatch: pytest.MonkeyPatch) -> list[object]:
+    # Keep the fake CLI and local Git transport, but only simulated time spends the budget.
+    budgets: list[object] = []
+    run = cast('Callable[..., subprocess.CompletedProcess[bytes]]', subprocess.run)
+    now = 0.0
+
+    def _run(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        if command[0] == 'gh' or (command[0] == 'git' and 'ls-remote' in command):
+            budgets.append(kwargs.pop('timeout', None))
+        return run(command, **kwargs)
+
+    def _sleep(seconds: float) -> None:
+        nonlocal now
+        now += seconds
+
+    monkeypatch.setattr(subprocess, 'run', _run)
+    monkeypatch.setattr(_host, '_monotonic', lambda: now)
+    monkeypatch.setattr(_stage, '_monotonic', lambda: now)
+    monkeypatch.setattr(_ci, '_monotonic', lambda: now)
+    monkeypatch.setattr(_ci, '_sleep', _sleep)
+    return budgets
 
 
 def prepare(
@@ -119,6 +151,65 @@ def published_package_reveal_context(
     monkeypatch.setattr(_host, 'repository_facts', _repository_facts)
     monkeypatch.setattr(_ci, 'ci_verdicts', _successful_checks)
     return paths, project
+
+
+@dataclass
+class PublishedLine:
+    paths: _config.Paths
+    project: _config.ProjectConfig
+    store: Path
+    commits: list[str]
+
+    def assert_nothing_retained(self) -> None:
+        assert _records.load_candidate(self.paths, self.project.name) is None
+        assert _candidate.read_ref(self.store, _candidate.CANDIDATE_REF) is None
+        assert _records.load_rewrite(self.paths, self.project.name) is None
+
+    def candidate(self) -> _records.CandidateRecord:
+        record = _records.load_candidate(self.paths, self.project.name)
+        assert record is not None
+        return record
+
+    def confirm(self, record: _records.CandidateRecord) -> None:
+        record_publication(self.paths, self.project, record)
+        git_bytes(self.store, 'update-ref', 'refs/heads/main', record.commit)
+        if record.poststate_tags is None:
+            if record.tag_intent:
+                git_bytes(
+                    self.store, 'update-ref', f'refs/tags/{record.tag_intent}', record.commit
+                )
+        else:
+            for tag in record.prestate_tags.keys() - record.poststate_tags.keys():
+                git_bytes(self.store, 'update-ref', '-d', f'refs/tags/{tag}')
+            for tag, oid in record.poststate_tags.items():
+                git_bytes(self.store, 'update-ref', f'refs/tags/{tag}', oid)
+        git_bytes(self.store, 'update-ref', '-d', _candidate.CANDIDATE_REF, record.commit)
+        _records.candidate_path(self.paths, self.project.name).unlink()
+
+    def confirm_withdrawal(self, *withdrawn: str) -> _withdrawals.WithdrawalEntry:
+        candidate = self.candidate()
+        assert candidate.replaces is not None
+        entry = _withdrawals.WithdrawalEntry(
+            self.project.owner,
+            self.project.repo,
+            candidate.commit,
+            candidate.replaces,
+            tuple(
+                WithdrawnPublication(
+                    oid,
+                    tuple(tag for tag, commit in candidate.prestate_tags.items() if oid == commit),
+                )
+                for oid in withdrawn
+            ),
+        )
+        self.confirm(candidate)
+        _withdrawals.record_withdrawal(self.paths, self.project.name, entry)
+        return entry
+
+    def prepare(self, *args: str) -> int:
+        return _cli.main(
+            ['prepare', '--project', self.project.name, '--yes', '--acknowledge-new-paths', *args]
+        )
 
 
 def read_gh_calls(path: Path) -> list[FakeGhCall]:

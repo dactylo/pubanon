@@ -106,6 +106,7 @@ jobs:
       url: https://pypi.org/p/pubanon
     permissions:
       actions: read
+      contents: read
       id-token: write
     steps:
       - name: Download CI distributions
@@ -115,6 +116,21 @@ jobs:
           path: dist/
           run-id: ${{ needs.verify.outputs.run-id }}
           github-token: ${{ github.token }}
+      - name: Verify the live release tag
+        id: check-tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          ref="refs/tags/$TAG"
+          live=$(git -c credential.helper='!gh auth git-credential' ls-remote --tags \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" |
+            awk -v ref="$ref" '$2 == ref {tag=$1} $2 == ref "^{}" {peeled=$1} END {print peeled ? peeled : tag}')
+          if [[ "$live" != "$GITHUB_SHA" ]]; then
+            echo "::error::$TAG is missing or no longer points to verified commit $GITHUB_SHA" >&2
+            exit 1
+          fi
       - name: Publish distributions
         uses: pypa/gh-action-pypi-publish@dc37677b2e1c63e2034f94d8a5b11f265b73ba33 # v1.14.2
         with:
@@ -131,6 +147,21 @@ jobs:
         uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
         with:
           python-version: "3.13"
+      - name: Verify the live release tag
+        id: check-tag
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAG: ${{ needs.verify.outputs.tag }}
+        run: |
+          ref="refs/tags/$TAG"
+          live=$(git -c credential.helper='!gh auth git-credential' ls-remote --tags \
+            "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$ref" "$ref^{}" |
+            awk -v ref="$ref" '$2 == ref {tag=$1} $2 == ref "^{}" {peeled=$1} END {print peeled ? peeled : tag}')
+          if [[ "$live" != "$GITHUB_SHA" ]]; then
+            echo "::error::$TAG is missing or no longer points to verified commit $GITHUB_SHA" >&2
+            exit 1
+          fi
       - name: Publish the draft release page
         id: page
         shell: python

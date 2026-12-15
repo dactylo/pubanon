@@ -25,7 +25,8 @@ class DurableWriteError(Exception):
         Args:
             replaced: Whether replacement returned successfully.
             replacement_attempted: Whether replacement started; an interrupt
-                can leave its outcome uncertain even when replaced is false.
+                can leave its outcome uncertain even when `replaced` is
+                `False`.
             interrupted: Whether a keyboard interrupt caused the failure.
         """
         super().__init__('durable write failed')
@@ -155,7 +156,7 @@ def sync_directory(path: Path) -> None:
     if os.name == 'nt':
         _windows_fs.check_directory(path)
         return
-    descriptor: int | None = None
+    descriptor = None
     try:
         descriptor = os.open(path, os.O_RDONLY)
         os.fsync(descriptor)
@@ -191,7 +192,9 @@ def durable_unlink(path: Path) -> None:
 
 
 def write_owner_only(path: Path, payload: bytes, *, exclusive: bool = False) -> None:
-    """Write a file that is created owner-only, never briefly readable by others.
+    """Write a file with owner-only permissions on POSIX.
+
+    On Windows, access depends on the configured filesystem permissions.
 
     Args:
         path: File to create, or to replace in place unless `exclusive` is set.
@@ -209,18 +212,18 @@ def write_owner_only(path: Path, payload: bytes, *, exclusive: bool = False) -> 
 
 
 def write_private(path: Path, payload: bytes) -> None:
-    """Durably replace a file with owner-only content.
+    """Durably replace a file using a temporary file in the existing parent.
 
-    Write a unique temporary in the existing parent directory with mode 0600,
-    fsync it, replace the target, and sync the directory. Remove the owned
-    temporary on failure without disturbing unrelated files.
+    Use mode `0600` on POSIX. On Windows, access depends on the configured
+    filesystem permissions. Sync the file before replacement and the directory
+    afterward. Cleanup of a leftover temporary file is best effort.
 
     Raises:
         DurableWriteError: A write step failed; the original error is chained.
             An interrupted replacement attempt can have an unknown outcome.
     """
-    descriptor: int | None = None
-    temporary: Path | None = None
+    descriptor = None
+    temporary = None
     replaced = False
     replacement_attempted = False
     try:

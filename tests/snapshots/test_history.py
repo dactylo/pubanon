@@ -9,7 +9,7 @@ from unittest.mock import patch
 
 import pytest
 
-from pubanon import _filesystem
+from pubanon import _cli, _filesystem
 from pubanon._cli import _arguments
 from pubanon._config import Paths, ProjectConfig
 from pubanon._errors import OperationCanceled, PubanonError
@@ -22,6 +22,7 @@ from pubanon._snapshots import (
     _rewrite,
     _source,
     _store,
+    _withdrawals,
 )
 from pubanon._snapshots._source import (
     Entry,
@@ -31,7 +32,8 @@ from pubanon._snapshots._source import (
     snapshot_digest,
 )
 from pubanon._terminal import escape
-from tests._git import git_env, git_text
+from tests._cli import PublishedLine
+from tests._git import git_bytes, git_env, git_text
 from tests._setup import make_paths, make_project_config
 from tests.snapshots.test_rewrite import history as _rewrite_history
 from tests.snapshots.test_rewrite import prepare as _prepare_rewrite
@@ -641,6 +643,7 @@ def test_history_delete_preserves_complete_replacement_evidence(
         )
     )
     ids[dependency] = entry.commit
+    new_tip = '1' * 40
     candidate = _records.CandidateRecord(
         commit='f' * 40,
         tree=record.tree,
@@ -655,9 +658,12 @@ def test_history_delete_preserves_complete_replacement_evidence(
         state=state,
         replaces=ids['selected'],
         replace_scope='one',
-        tip=ids['new-descendant'],
+        tip=new_tip,
         poststate_tags={'v1.0.0': ids['prestate-tag']},
-        replayed=(_records.ReplayEntry(ids['old-descendant'], ids['new-descendant']),),
+        replayed=(
+            _records.ReplayEntry(ids['old-descendant'], ids['new-descendant']),
+            _records.ReplayEntry(ids['old-tip'], new_tip),
+        ),
     )
     _records.save_candidate(paths, project.name, candidate)
     with pytest.raises(PubanonError, match=r'snapshot|rewrite'):
@@ -903,6 +909,19 @@ def test_history_delete_retries_partial_deletion(
     assert entry.record.pinned is not None
     assert entry.record.source_bookmark is not None
     original = _history.run_git
+
+    def _fail_bookmark(*_args: object) -> None:
+        raise PubanonError('cannot release bookmark')
+
+    review = _inspection.inspection_path(paths, project.name, entry.commit)
+    review.mkdir(parents=True)
+    with monkeypatch.context() as scoped:
+        scoped.setattr(_source, 'remove_bookmark', _fail_bookmark)
+        with pytest.raises(PubanonError) as failure:
+            _history.delete_publication(paths, project, entry)
+    assert not review.exists()
+    assert 'Completed: review directory removed or absent' in failure.value.render()
+    assert 'Remaining: source bookmark' in failure.value.render()
 
     def _fail_archive(
         args: list[str], *, cwd: Path | None, check: bool = True, input_bytes: bytes | None = None
@@ -1546,3 +1565,73 @@ def test_source_guidance_refuses_symlinked_worktree_parent(tmp_path: Path) -> No
         lines = _history.source_guidance(paths, _guidance_project(tmp_path), entry)
     assert not any(line.startswith('git ') for line in lines)
     assert any('parent is occupied' in line for line in lines)
+
+
+def test_withdrawn_multitag_correction_keeps_selection_and_name_reservation(
+    published_line: Callable[..., PublishedLine],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    paths, name = line.paths, line.project.name
+    kept, original = line.commits
+    git_bytes(line.store, 'update-ref', 'refs/tags/v4.0.0', original)
+    assert line.prepare('--replace', 'v3.4.0', '--message', 'Correct the release') == 0
+    correction = line.candidate()
+    line.confirm(correction)
+    assert correction.tag_intent is None
+    assert correction.poststate_tags == {
+        'v3.2.0': kept,
+        'v3.4.0': correction.commit,
+        'v4.0.0': correction.commit,
+    }
+    assert line.prepare('--withdraw-after', 'v3.2.0') == 0
+    entry = line.confirm_withdrawal(correction.commit)
+    assert _history.select_publication(paths, name, 'v3.4.0').commit == original
+    assert (
+        _history.select_publication(paths, name, correction.commit[:12]).commit
+        == correction.commit
+    )
+
+    # A later whole-history replacement makes the withdrawing publication eligible for clean.
+    assert line.prepare('--replace', 'all', '--version', '5.0.0') == 0
+    line.confirm(line.candidate())
+    assert _cli.main(['clean', '--project', name, '--yes']) == 0
+    for oid in (correction.commit, entry.withdrawing):
+        with pytest.raises(PubanonError, match='unknown'):
+            _history.select_publication(paths, name, oid[:12])
+    assert _withdrawals.load_withdrawals(paths, name) == (entry,)
+    assert line.prepare('--version', '3.4.0') == 1
+    assert (
+        f'v3.4.0 was withdrawn from {line.project.owner}/{line.project.repo}'
+        in capsys.readouterr().err
+    )
+
+
+def test_withdrawn_version_selection_is_unchanged(
+    published_line: Callable[..., PublishedLine],
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    _, withdrawn = line.commits
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    entry = line.confirm_withdrawal(withdrawn)
+    paths, name = line.paths, line.project.name
+
+    def select(selector: str) -> _history.PublicationEntry:
+        return _history.select_publication(paths, name, selector)
+
+    assert select('v3.4.0').commit == withdrawn
+    duplicate = _derived_entry(paths, line.project, select('v3.4.0'), 1_700_000_100)
+    with pytest.raises(PubanonError, match='ambiguous') as ambiguous:
+        select('v3.4.0')
+    assert duplicate.commit in ambiguous.value.render()
+    assert withdrawn in ambiguous.value.render()
+    assert select(duplicate.commit[:12]).commit == duplicate.commit
+    assert select(withdrawn[:12]).commit == withdrawn
+    git_bytes(line.store, 'update-ref', 'refs/tags/v3.4.0', duplicate.commit)
+    assert select('v3.4.0').commit == duplicate.commit
+    assert select(withdrawn[:12]).withdrawn_by == entry.withdrawing
+    for oid in (withdrawn, entry.withdrawing):
+        _history.delete_publication(paths, line.project, select(oid[:12]))
+        with pytest.raises(PubanonError, match='unknown'):
+            select(oid[:12])
+        assert _withdrawals.load_withdrawals(paths, name) == (entry,)

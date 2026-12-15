@@ -2,6 +2,7 @@
 
 import os
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, replace
 from dataclasses import field as dataclass_field
 from typing import Literal
@@ -18,7 +19,7 @@ from pubanon._config import (
 )
 from pubanon._errors import OperationCanceled, PubanonError, PublicationCanceled
 from pubanon._gate import RuleClass
-from pubanon._remote import _host, _lifecycle, _releases, _stage, _watch
+from pubanon._remote import _host, _lifecycle, _releases, _stage, _watch, _withdraw
 from pubanon._remote._ci import (
     RUN_ON_PUSH_VARIABLE,
     ci_acceptance,
@@ -38,6 +39,8 @@ from pubanon._snapshots import (
     _reports,
     _source,
     _verification,
+    _withdrawal,
+    _withdrawals,
 )
 from pubanon._snapshots._candidate import CANDIDATE_REF, published_refs, save_candidate
 from pubanon._snapshots._records import (
@@ -47,7 +50,7 @@ from pubanon._snapshots._records import (
     load_candidate,
 )
 from pubanon._snapshots._source import check_source_safety
-from pubanon._snapshots._store import store_path
+from pubanon._snapshots._store import replacement_descendants, store_path
 from pubanon._snapshots._verification import verify_retained_candidate
 from pubanon._terminal import (
     confirm,
@@ -73,6 +76,11 @@ CORRECTION_RESTORE_NOTE = (
     'Restoring briefly puts back the history you are correcting. To remove it afterward, '
     'see "Recreating the final repository" in the operator guide.'
 )
+_PAGE_QUESTIONS = {
+    'create': ' and create its release page',
+    'update': ' and update its release notes',
+}
+_SAVED_REFS_FACT = 'main and the tags this push would change are at the values pubanon saved.'
 
 
 @dataclass(frozen=True)
@@ -103,8 +111,12 @@ class PublishContext:
 class SyncContext:
     """Bundle the facts and interaction mode for one host catch-up.
 
-    Positional constructor inputs provide the derived paths, active global
-    configuration, selected project, and interaction mode.
+    Attributes:
+        paths: Derived configuration and data paths.
+        global_config: Active global identity and content rules.
+        project: Selected project and final repository.
+        yes: Skip ordinary confirmation. Unacknowledged historical exposure
+            still requires an interactive decision, so this mode refuses it.
     """
 
     paths: Paths
@@ -115,30 +127,28 @@ class SyncContext:
 
 
 @dataclass(frozen=True)
-class _Verified:
-    """Bind a verified destination to its fresh remote references."""
+class _WithdrawalReview:
+    """Keep the frozen withdrawal and the selected pages through confirmation."""
 
-    destination: Destination
-    remote: RemoteRefs
+    line: _withdrawal.Withdrawal
+    pages: tuple[_host.GitHubRelease, ...]
+    outcomes: tuple[_withdraw.PageOutcome, ...]
 
 
 def _acknowledge_exposure(
-    paths: Paths,
-    configs: tuple[GlobalConfig, ProjectConfig],
+    ctx: PublishContext | SyncContext,
     audit: _audit.HistoryAudit,
     history: tuple[tuple[str, ...], dict[str, str]],
-    *,
-    unattended: bool,
 ) -> ProjectConfig:
     """Record an informed decision for current historical exposures."""
-    _g, p = configs
+    paths, p = ctx.paths, ctx.project
     commits, tags = history
     digest = _audit.exposure_digest(audit.findings)
     if not digest or digest == p.acknowledged_exposure:
         if audit.findings and p.visibility == 'private':
             output(_history_output.history_reminder(audit.findings), kind='warning')
         return p
-    if unattended:
+    if ctx.yes:
         raise PubanonError(
             '--yes cannot acknowledge historical exposure',
             recovery=('run pubanon audit to review the findings, then rerun without --yes'),
@@ -146,7 +156,9 @@ def _acknowledge_exposure(
 
     derived = derived_private_terms(paths, p, os.environ)
     heading('Historical exposure review', separate=True)
-    for line in _history_output.finding_summary(audit, configs, derived, commits, tags):
+    for line in _history_output.finding_summary(
+        audit, (ctx.global_config, p), derived, commits, tags
+    ):
         output(line)
     if p.visibility == 'private':
         release = _history_output.earliest_release(audit, commits, tags)
@@ -157,6 +169,12 @@ def _acknowledge_exposure(
         output(
             f'{_history_output.correction_text(release)} This is cheapest now, before more '
             'releases and release pages build on this history.'
+        )
+    elif isinstance(ctx, SyncContext):
+        output(
+            'Restoring this saved history to a public repository may expose previously private '
+            'matches. Clones, forks and caches can keep copies even if you replace the history.',
+            kind='warning',
         )
     else:
         output(
@@ -169,6 +187,14 @@ def _acknowledge_exposure(
     updated = replace(p, acknowledged_exposure=digest)
     save_project(paths, updated)
     return updated
+
+
+def _add_settlement_facts(
+    error: PubanonError, push_error: PubanonError | None, observation: str
+) -> None:
+    """Preserve the transport diagnostic and host observation with a local failure."""
+    facts = (push_error.render() if push_error else None, observation, error.fact)
+    error.fact = '\n'.join(filter(None, facts))
 
 
 def _audit_sync(
@@ -218,13 +244,7 @@ def _audit_sync(
         if item.rule_class is RuleClass.HYGIENE:
             label = _history_output.HISTORY_LABELS[item.rule_class]
             output(f'{label}: {escape(item.description)}', kind='warning')
-    _acknowledge_exposure(
-        ctx.paths,
-        (ctx.global_config, ctx.project),
-        full_audit,
-        (full_commits, local_tags),
-        unattended=ctx.yes,
-    )
+    _acknowledge_exposure(ctx, full_audit, (full_commits, local_tags))
 
 
 def _classify_ref_drift(
@@ -282,6 +302,16 @@ def _classify_ref_drift(
     if rewound.returncode == 1:
         return 'diverged', current_commit
     raise PubanonError('cannot classify source ref drift')
+
+
+def _derive_withdrawal(ctx: PublishContext) -> _withdrawal.Withdrawal:
+    """Recover the withdrawal from the frozen prestate, including after local finalization."""
+    record = ctx.record
+    if record.replaces is None:
+        raise PubanonError('withdrawal snapshot has no kept commit')
+    store = store_path(ctx.paths, ctx.project.name)
+    descendants = replacement_descendants(store, record.replaces, record.prestate_main)
+    return _withdrawal.derive_withdrawal(store, record.replaces, descendants, record.prestate_tags)
 
 
 def _expected_pushed(record: CandidateRecord) -> RemoteRefs:
@@ -373,6 +403,14 @@ def _managed_outcome(record: CandidateRecord, remote: RemoteRefs) -> str:
     return 'indeterminate'
 
 
+def _persisted_publish_command(ctx: PublishContext) -> str:
+    """Select the retry command from the candidate left by an atomic write."""
+    current = load_candidate(ctx.paths, ctx.project.name)
+    if current is not None and current.state == STATE_UNKNOWN_OUTCOME:
+        return 'pubanon publish --resolve'
+    return 'pubanon publish'
+
+
 def _preserve_replayed_sources(ctx: PublishContext) -> PublishContext:
     """Persist each derived publication's independent frozen locator before creation."""
     for index, entry in enumerate(ctx.record.replayed):
@@ -443,6 +481,19 @@ def _outcome_unknown_cancelled(error: KeyboardInterrupt | OperationCanceled) -> 
     )
 
 
+def _publication_inputs(
+    ctx: PublishContext,
+    load_page_request: Callable[[], _releases.PageRequest] | None,
+) -> PublishContext:
+    """Require a known outcome and permitted approval mode before reading page inputs."""
+    _candidate.require_known_outcome(ctx.record)
+    if ctx.record.replace_scope == 'withdraw':
+        _withdraw.refuse_unattended_withdrawal(yes=ctx.yes)
+    if load_page_request is None:
+        return ctx
+    return replace(ctx, release_page=load_page_request())
+
+
 def _refresh_source_tags(ctx: PublishContext) -> None:
     """Refresh opted-in local tags after finalization without changing the host outcome."""
     if not ctx.project.source_tags:
@@ -486,6 +537,9 @@ def _push_args(record: CandidateRecord) -> list[str]:
 def _refuse_immutable_tag_changes(destination: Destination, record: CandidateRecord) -> None:
     """Refuse moving or removing a published tag that has an immutable release page."""
     changed = {tag for tag in _changed_tags(record) if tag in record.prestate_tags}
+    if record.replace_scope == 'withdraw':
+        # The graph proof established that only withdrawn tags are absent afterward.
+        changed.intersection_update(_records.candidate_poststate(record)[1])
     if not changed:
         return
     pages = sorted(
@@ -507,7 +561,9 @@ def _refuse_immutable_tag_changes(destination: Destination, record: CandidateRec
         )
 
 
-def _replacement_review(ctx: PublishContext, verified: _Verified, page: _releases.PagePlan) -> str:
+def _replacement_review(
+    ctx: PublishContext, destination: Destination, page: _releases.PagePlan
+) -> str:
     """Summarize the replacement scope before its single approval question."""
     record = ctx.record
     if record.replaces is None or record.prestate_main is None:
@@ -517,9 +573,9 @@ def _replacement_review(ctx: PublishContext, verified: _Verified, page: _release
     rows = [
         (
             'Repository',
-            f'{escape(verified.destination.owner)}/{escape(verified.destination.repo)}',
+            f'{escape(destination.owner)}/{escape(destination.repo)}',
         ),
-        ('Visibility', escape(verified.destination.visibility)),
+        ('Visibility', escape(destination.visibility)),
     ]
     tags = sorted(tag for tag, oid in record.prestate_tags.items() if oid == record.replaces)
     rows.append(
@@ -561,33 +617,37 @@ def _replacement_review(ctx: PublishContext, verified: _Verified, page: _release
         'may remain.',
         kind='warning',
     )
+    pages = 'Other GitHub Releases' if page.action in {'create', 'update'} else 'GitHub Releases'
     output(
-        'warning: Existing clones may retain old history; GitHub Releases and uploaded '
-        'packages are unchanged.',
+        f'warning: Existing clones may retain old history. {pages} and uploaded packages '
+        'are unchanged.',
         kind='warning',
     )
-    if verified.destination.visibility == 'public':
+    if destination.visibility == 'public':
         output('warning: Public forks and caches may also retain the old commits.', kind='warning')
-    suffix = ' and create its release page' if page.action == 'create' else ''
+    suffix = _PAGE_QUESTIONS.get(page.action, '')
     return f'Publish this replacement{suffix}?'
 
 
 def _publication_review_question(
     ctx: PublishContext,
-    verified: _Verified,
+    destination: Destination,
     page: _releases.PagePlan,
     proof: _verification.ObjectProof,
+    withdrawal: _WithdrawalReview | None,
 ) -> str:
     """Present the selected publication operation and return its confirmation."""
-    report = _reports.publication_report(ctx.paths, proof, ctx.project)
-    if ctx.record.replaces is not None:
-        question = _replacement_review(ctx, verified, page)
+    report, count = _reports.publication_report(ctx.paths, proof, ctx.project)
+    if withdrawal is not None:
+        question = _withdraw.show_withdrawal_review(
+            ctx.record, withdrawal.line, withdrawal.pages, page, ctx.project.package
+        )
+    elif ctx.record.replaces is not None:
+        question = _replacement_review(ctx, destination, page)
     else:
-        destination = verified.destination
         target = f'{escape(destination.owner)}/{escape(destination.repo)}'
         what = escape(ctx.record.tag_intent or 'untagged snapshot')
         heading(f'Publish {what}')
-        count = len(_reports.tree_paths(ctx.paths, ctx.project.name, ctx.record.commit))
         changes = 'first release' if ctx.record.prestate_main is None else 'since last release'
         fields(
             [
@@ -597,7 +657,7 @@ def _publication_review_question(
             ]
         )
         _releases.show_page_plan(page)
-        suffix = ' and create its release page' if page.action == 'create' else ''
+        suffix = _PAGE_QUESTIONS.get(page.action, '')
         question = f'Publish {what} to {target}{suffix}?'
     if ctx.project.settings is not None:
         output(field('Description', escape(ctx.project.settings.description) or '(empty)'))
@@ -614,6 +674,24 @@ def _publication_review_question(
             kind='warning',
         )
     return question
+
+
+def _report_not_pushed(push_error: PubanonError | None, escaped_drift: str | None) -> None:
+    """Report read-back facts after restoring the retained snapshot."""
+    drift_fact = None if escaped_drift is None else f'unrelated remote drift: {escaped_drift}'
+    if push_error is None:
+        if drift_fact is not None:
+            output(drift_fact, kind='warning')
+        return
+    facts = [push_error.fact] if push_error.fact else []
+    facts.append(_SAVED_REFS_FACT)
+    if drift_fact is None:
+        push_error.recovery = 'fix the cause shown above, then run pubanon publish'
+    else:
+        facts.append(drift_fact)
+        push_error.recovery = 'pubanon repo verify'
+    push_error.fact = '\n'.join(facts)
+    raise push_error
 
 
 def _require_final_push_ci(destination: Destination) -> None:
@@ -674,7 +752,10 @@ def _require_stage_ci(ctx: PublishContext, tip: str) -> None:
 
 
 def _review_publication(
-    ctx: PublishContext, verified: _Verified, page: _releases.PagePlan
+    ctx: PublishContext,
+    destination: Destination,
+    page: _releases.PagePlan,
+    withdrawal: _WithdrawalReview | None = None,
 ) -> None:
     """Verify and review one candidate before attempting a push."""
     main, tags = published_refs(ctx.paths, ctx.project.name)
@@ -701,20 +782,16 @@ def _review_publication(
                     'current identity: pubanon discard, then pubanon prepare --replace all'
                 ),
             )
-        _acknowledge_exposure(
-            ctx.paths,
-            (ctx.global_config, ctx.project),
-            audit,
-            (commits, tags),
-            unattended=ctx.yes,
-        )
+        _acknowledge_exposure(ctx, audit, (commits, tags))
     # Re-prove objects: the record was rewritten and prompts ran since _verify_for_publish.
     proof = _verification.prove_objects(ctx.paths, ctx.project.name, ctx.record)
-    question = _publication_review_question(ctx, verified, page, proof)
+    question = _publication_review_question(ctx, destination, page, proof, withdrawal)
     inspection = _verification.materialize_inspect(ctx.paths, ctx.project.name, proof)
     if verbose_enabled():
         output(field('Review copy', display_path(inspection)))
-    if not ctx.yes and not confirm(question):
+    if not ctx.yes and not (
+        confirm(question, default=False) if withdrawal is not None else confirm(question)
+    ):
         raise PublicationCanceled(
             'Canceled. Nothing was published.',
             fact='The prepared snapshot is kept.',
@@ -729,12 +806,7 @@ def _save_publication_state(
     try:
         save_candidate(ctx.paths, ctx.project.name, record)
     except (OperationCanceled, KeyboardInterrupt) as error:
-        current = load_candidate(ctx.paths, ctx.project.name)
-        recovery = (
-            'pubanon publish --resolve'
-            if current is not None and current.state == STATE_UNKNOWN_OUTCOME
-            else 'pubanon publish'
-        )
+        recovery = _persisted_publish_command(ctx)
         raise _publication_cancelled(
             error,
             headline='Canceled. Nothing was published.',
@@ -744,14 +816,41 @@ def _save_publication_state(
         ) from None
 
 
+def _restore_retained_state(
+    ctx: PublishContext, push_error: PubanonError | None, drift: str | None
+) -> None:
+    """Restore the candidate and keep the push refusal if the atomic write fails."""
+    try:
+        _save_publication_state(
+            ctx,
+            replace(ctx.record, state=STATE_RETAINED),
+            cancellation_fact='The repository still points to the previous published snapshot.',
+        )
+    except (OSError, PubanonError) as error:
+        failure = error if isinstance(error, PubanonError) else PubanonError(str(error))
+        observation = _SAVED_REFS_FACT
+        if drift is not None:
+            observation += f'\nunrelated remote drift: {drift}'
+        _add_settlement_facts(failure, push_error, observation)
+        if not isinstance(error, OperationCanceled):
+            try:
+                retry = _persisted_publish_command(ctx)
+            except PubanonError as unreadable:
+                failure.fact = f'{failure.fact}\n{unreadable}'
+                retry = 'pubanon status'
+            if retry == 'pubanon publish' and drift is not None:
+                retry = 'pubanon repo verify'
+            failure.recovery = f'repair the private state write failure, then run {retry}'
+        raise failure from None
+
+
 def _sync_args(
     local_main: str,
-    local_tags: dict[str, str],
-    remote: RemoteRefs,
+    missing_tags: dict[str, str],
+    remote_main: str | None,
 ) -> list[str]:
     """Build exact synchronization leases and refspecs."""
-    missing_tags = {tag: local_tags[tag] for tag in local_tags if tag not in remote.tags}
-    args = ['--atomic', f'--force-with-lease=refs/heads/main:{remote.main or ""}']
+    args = ['--atomic', f'--force-with-lease=refs/heads/main:{remote_main or ""}']
     args.extend(f'--force-with-lease=refs/tags/{tag}:' for tag in sorted(missing_tags))
     args.append('--no-follow-tags')
     args.append(f'{local_main}:refs/heads/main')
@@ -814,175 +913,42 @@ def _unrelated_drift(record: CandidateRecord, remote: RemoteRefs) -> str | None:
     return '; '.join(parts) or None
 
 
-def _settle(
-    ctx: PublishContext,
-    remote: RemoteRefs,
-    push_error: PubanonError | None,
-) -> str:
-    """Apply one classified managed outcome to local candidate state."""
+def _classify_settlement(
+    ctx: PublishContext, remote: RemoteRefs, push_error: PubanonError | None
+) -> tuple[str, str | None]:
+    """Classify the observed refs using durable landing evidence and describe any drift."""
     outcome = _managed_outcome(ctx.record, remote)
     drift = _unrelated_drift(ctx.record, remote)
-    if outcome != 'pushed' and _verification.confirmed_publication(
-        ctx.paths, ctx.project.name, ctx.record
-    ):
+    if outcome == 'pushed':
+        return outcome, drift
+    try:
+        confirmed = _verification.confirmed_publication(ctx.paths, ctx.project.name, ctx.record)
+    except (PubanonError, KeyboardInterrupt) as error:
+        if isinstance(error, (OperationCanceled, KeyboardInterrupt)):
+            failure = _outcome_unknown_cancelled(error)
+        else:
+            failure = error
+            failure.recovery = (
+                'repair the unreadable publication evidence, then run pubanon publish --resolve'
+            )
+        observation = (
+            _SAVED_REFS_FACT
+            if outcome == 'not-pushed'
+            else f'Observed repository refs: {escape(_host.remote_refs_text(remote))}'
+        )
+        _add_settlement_facts(failure, push_error, observation)
+        raise failure from None
+    if confirmed:
         outcome = 'pushed'
         drift = (
             'current host refs differ from the confirmed published snapshot: '
             + _host.remote_refs_text(remote)
         )
-    escaped_drift = None if drift is None else escape(drift)
-    if outcome == 'pushed':
-        if ctx.record.source_bookmark is None:
-            raise PubanonError('confirmed snapshot source bookmark is missing')
-        try:
-            _history.record_publication(ctx.paths, ctx.project, ctx.record)
-            _finalize(ctx)
-            _refresh_source_tags(ctx)
-        except (OSError, PubanonError, KeyboardInterrupt) as error:
-            failure = (
-                error
-                if isinstance(error, PubanonError)
-                else OperationCanceled('Local finalization is incomplete.')
-                if isinstance(error, KeyboardInterrupt)
-                else PubanonError(str(error))
-            )
-            landed = (
-                f'Published and verified commit {escape(ctx.record.commit)} '
-                'on the host repository.'
-            )
-            failure.fact = f'{landed}\n{failure.fact}' if failure.fact else landed
-            if (
-                isinstance(failure, OperationCanceled)
-                and not _records.candidate_path(ctx.paths, ctx.project.name).exists()
-            ):
-                failure.diagnostic_kind = 'success'
-                failure.args = ('Publication and local finalization completed.',)
-                failure.recovery = 'pubanon status --remote; do not publish a new snapshot'
-                raise failure from None
-            if isinstance(failure, OperationCanceled):
-                failure.diagnostic_kind = 'error'
-            failure.args = (
-                'Local finalization is incomplete.'
-                if isinstance(failure, OperationCanceled)
-                else f'Local finalization is incomplete: {failure}',
-            )
-            failure.recovery = (
-                'Do not publish a new snapshot to resolve this error. '
-                'Run pubanon publish --resolve to reconcile local state.'
-            )
-            raise failure from None
-        if escaped_drift is not None:
-            raise PubanonError(
-                'snapshot landed and must not be retried; '
-                'unrelated remote drift blocks later publication until resolved',
-                fact=escaped_drift,
-                recovery='pubanon repo verify',
-            )
-        return outcome
-    if outcome == 'not-pushed':
-        _save_publication_state(
-            ctx,
-            replace(ctx.record, state=STATE_RETAINED),
-            cancellation_fact=(
-                'The repository still points to the previous published snapshot. '
-                'The prepared snapshot is available to publish.'
-            ),
-        )
-        if escaped_drift is not None:
-            output(f'unrelated remote drift: {escaped_drift}', kind='warning')
-        return outcome
-    managed_tags = _changed_tags(ctx.record)
-    pushed = _expected_pushed(ctx.record)
-    pushed_tags = {tag: pushed.tags[tag] for tag in managed_tags if tag in pushed.tags}
-    actual_tags = {tag: remote.tags[tag] for tag in managed_tags if tag in remote.tags}
-    raise PubanonError(
-        'publication outcome is indeterminate',
-        expected=(
-            'before: '
-            + escape(
-                _host.remote_refs_text(
-                    RemoteRefs(
-                        ctx.record.prestate_main,
-                        {
-                            tag: ctx.record.prestate_tags[tag]
-                            for tag in managed_tags
-                            if tag in ctx.record.prestate_tags
-                        },
-                    )
-                )
-            )
-            + '; after push: '
-            + escape(_host.remote_refs_text(RemoteRefs(pushed.main, pushed_tags)))
-        ),
-        actual=escape(_host.remote_refs_text(RemoteRefs(remote.main, actual_tags))),
-        fact=(None if escaped_drift is None else f'unrelated remote drift: {escaped_drift}'),
-        recovery=(
-            'pubanon publish --resolve once the remote settles, or pubanon discard '
-            '--force to abandon the evidence; force discard abandons the ability to '
-            'determine whether the push landed'
-        ),
-    ) from push_error
-
-
-def _push_candidate(ctx: PublishContext, verified: _Verified) -> None:
-    """Push one verified candidate with unknown-outcome protection."""
-    unknown = replace(ctx.record, state=STATE_UNKNOWN_OUTCOME)
-    try:
-        _save_publication_state(
-            ctx, unknown, cancellation_fact='No push was attempted; prepared snapshot is retained.'
-        )
-    except (OSError, PubanonError) as error:
-        if isinstance(error, OperationCanceled):
-            raise
-        current = load_candidate(ctx.paths, ctx.project.name)
-        retry = (
-            'pubanon publish --resolve'
-            if current is not None and current.state == STATE_UNKNOWN_OUTCOME
-            else 'pubanon publish'
-        )
-        raise PubanonError(
-            'Nothing was published; snapshot state could not be saved',
-            fact=f'Source repository: {escape(path_text(ctx.project.source_path))}\n{error}',
-            recovery=f'Restore private state write access, then run {retry}. '
-            'The prepared snapshot and source bookmark are retained.',
-        ) from error
-    ctx = replace(ctx, record=unknown)
-    push_error: PubanonError | None = None
-    try:
-        _host.push(
-            verified.destination,
-            store_path(ctx.paths, ctx.project.name),
-            _push_args(ctx.record),
-        )
-    except (OperationCanceled, KeyboardInterrupt) as error:
-        raise _outcome_unknown_cancelled(error) from None
-    except PubanonError as error:
-        push_error = error
-    try:
-        remote = _host.ls_remote(verified.destination, ctx.paths, ctx.project.name)
-    except (OperationCanceled, KeyboardInterrupt) as error:
-        raise _outcome_unknown_cancelled(error) from None
-    except PubanonError as read_error:
-        facts = [read_error.render()]
-        if push_error is not None:
-            facts.insert(0, push_error.render())
-        raise PubanonError(
-            'the outcome of the last publication is unknown',
-            fact='; '.join(facts),
-            recovery='pubanon publish --resolve',
-        ) from read_error
-    if _settle(ctx, remote, push_error) == 'not-pushed':
-        if push_error is not None:
-            raise push_error
-        raise PubanonError(
-            'The repository still points to the previous published snapshot; '
-            'the prepared snapshot is available',
-            recovery='rerun pubanon publish',
-        )
+    return outcome, drift
 
 
 def _verify_publication_route(ctx: PublishContext) -> None:
-    """Require the exact private staged candidate and every configured CI check."""
+    """Require a matching staged tip and its CI evidence only on the staged route."""
     if ctx.project.publication_route == 'direct':
         return
     tip = _records.candidate_tip(ctx.record)
@@ -995,6 +961,30 @@ def _verify_publication_route(ctx: PublishContext) -> None:
             recovery='pubanon stage push',
         )
     _require_stage_ci(ctx, tip)
+
+
+def _confirm_publication(
+    ctx: PublishContext,
+    destination: Destination,
+    withdrawal: _WithdrawalReview | None,
+) -> tuple[PublishContext, _releases.PagePlan]:
+    """Freeze the page plan, preserve the source and confirm the complete operation."""
+    page = _releases.plan_publication_page(
+        ctx.paths, ctx.global_config, ctx.project, ctx.record, ctx.release_page
+    )
+    if withdrawal is None:
+        _verify_publication_route(ctx)
+    ctx = _preserve_source(ctx)
+    ctx = _preserve_replayed_sources(ctx)
+    _history.preserve_previous_tip(ctx.paths, ctx.project.name, ctx.record)
+    _review_publication(ctx, destination, page, withdrawal)
+    if withdrawal is not None:
+        _verify_publication_route(ctx)
+    elif ctx.project.ci_workflow and ctx.project.publication_route != 'direct':
+        _require_stage_ci(ctx, _records.candidate_tip(ctx.record))
+    if not ctx.yes:
+        _host.verify_destination(ctx.paths, ctx.global_config, ctx.project)
+    return ctx, page
 
 
 def _verify_source(ctx: PublishContext) -> None:
@@ -1089,6 +1079,189 @@ def _verify_sync_prefix(
             )
 
 
+def _withdrawal_entry(
+    record: CandidateRecord, line: _withdrawal.Withdrawal
+) -> _withdrawals.WithdrawalEntry:
+    """Use the recorded destination even when configuration changes before resolution."""
+    destination = record.destination
+    return _withdrawals.WithdrawalEntry(
+        destination.owner, destination.repo, record.commit, line.kept, line.withdrawn
+    )
+
+
+def _prepare_withdrawal_review(ctx: PublishContext, destination: Destination) -> _WithdrawalReview:
+    """Validate the prospective history entry and route before selecting any pages."""
+    line = _derive_withdrawal(ctx)
+    _withdrawals.check_withdrawal_entry(
+        ctx.paths, ctx.project.name, _withdrawal_entry(ctx.record, line)
+    )
+    _verify_publication_route(ctx)
+    pages = _withdraw.select_withdrawn_pages(destination, line.withdrawn_tags)
+    outcomes = tuple(_withdraw.PageOutcome(page.tag, page.identifier, 'pending') for page in pages)
+    return _WithdrawalReview(line, pages, outcomes)
+
+
+def _settle(
+    ctx: PublishContext,
+    remote: RemoteRefs,
+    push_error: PubanonError | None,
+) -> str:
+    """Apply one classified managed outcome to local candidate state."""
+    try:
+        outcome, drift = _classify_settlement(ctx, remote, push_error)
+    except KeyboardInterrupt as error:
+        raise _outcome_unknown_cancelled(error) from None
+    escaped_drift = None if drift is None else escape(drift)
+    if outcome == 'pushed':
+        if ctx.record.source_bookmark is None:
+            raise PubanonError('confirmed snapshot source bookmark is missing')
+        try:
+            _history.record_publication(ctx.paths, ctx.project, ctx.record)
+            if ctx.record.replace_scope == 'withdraw':
+                line = _derive_withdrawal(ctx)
+                _withdrawals.record_withdrawal(
+                    ctx.paths, ctx.project.name, _withdrawal_entry(ctx.record, line)
+                )
+            _finalize(ctx)
+            _refresh_source_tags(ctx)
+        except (OSError, PubanonError, KeyboardInterrupt) as error:
+            failure = (
+                error
+                if isinstance(error, PubanonError)
+                else OperationCanceled('Local finalization is incomplete.')
+                if isinstance(error, KeyboardInterrupt)
+                else PubanonError(str(error))
+            )
+            landed = (
+                f'Published and verified commit {escape(ctx.record.commit)} '
+                'on the host repository.'
+            )
+            failure.fact = f'{landed}\n{failure.fact}' if failure.fact else landed
+            if (
+                isinstance(failure, OperationCanceled)
+                and not _records.candidate_path(ctx.paths, ctx.project.name).exists()
+            ):
+                failure.diagnostic_kind = 'success'
+                failure.args = ('Publication and local finalization completed.',)
+                failure.recovery = 'pubanon status --remote; do not publish a new snapshot'
+                raise failure from None
+            if isinstance(failure, OperationCanceled):
+                failure.diagnostic_kind = 'error'
+            failure.args = (
+                'Local finalization is incomplete.'
+                if isinstance(failure, OperationCanceled)
+                else f'Local finalization is incomplete: {failure}',
+            )
+            failure.recovery = (
+                'Do not publish a new snapshot to resolve this error. '
+                'Run pubanon publish --resolve to reconcile local state.'
+            )
+            raise failure from None
+        if escaped_drift is not None:
+            raise PubanonError(
+                'snapshot landed and must not be retried; '
+                'unrelated remote drift blocks later publication until resolved',
+                fact=escaped_drift,
+                recovery='pubanon repo verify',
+            )
+        return outcome
+    if outcome == 'not-pushed':
+        _restore_retained_state(ctx, push_error, escaped_drift)
+        _report_not_pushed(push_error, escaped_drift)
+        return outcome
+    managed_tags = _changed_tags(ctx.record)
+    pushed = _expected_pushed(ctx.record)
+    pushed_tags = {tag: pushed.tags[tag] for tag in managed_tags if tag in pushed.tags}
+    actual_tags = {tag: remote.tags[tag] for tag in managed_tags if tag in remote.tags}
+    raise PubanonError(
+        'publication outcome is indeterminate',
+        expected=(
+            'before: '
+            + escape(
+                _host.remote_refs_text(
+                    RemoteRefs(
+                        ctx.record.prestate_main,
+                        {
+                            tag: ctx.record.prestate_tags[tag]
+                            for tag in managed_tags
+                            if tag in ctx.record.prestate_tags
+                        },
+                    )
+                )
+            )
+            + '; after push: '
+            + escape(_host.remote_refs_text(RemoteRefs(pushed.main, pushed_tags)))
+        ),
+        actual=escape(_host.remote_refs_text(RemoteRefs(remote.main, actual_tags))),
+        fact=(None if escaped_drift is None else f'unrelated remote drift: {escaped_drift}'),
+        recovery=(
+            'pubanon publish --resolve once the remote settles, or pubanon discard '
+            '--force to abandon the evidence; force discard abandons the ability to '
+            'determine whether the push landed'
+        ),
+    ) from push_error
+
+
+def _push_candidate(ctx: PublishContext, destination: Destination) -> None:
+    """Push one verified candidate with unknown-outcome protection."""
+    unknown = replace(ctx.record, state=STATE_UNKNOWN_OUTCOME)
+    try:
+        _save_publication_state(
+            ctx, unknown, cancellation_fact='No push was attempted; prepared snapshot is retained.'
+        )
+    except (OSError, PubanonError) as error:
+        if isinstance(error, OperationCanceled):
+            raise
+        retry = _persisted_publish_command(ctx)
+        raise PubanonError(
+            'Nothing was published; snapshot state could not be saved',
+            fact=f'Source repository: {escape(path_text(ctx.project.source_path))}\n{error}',
+            recovery=f'Restore private state write access, then run {retry}. '
+            'The prepared snapshot and source bookmark are retained.',
+        ) from error
+    ctx = replace(ctx, record=unknown)
+    push_error = None
+    try:
+        _host.push(
+            destination,
+            store_path(ctx.paths, ctx.project.name),
+            _push_args(ctx.record),
+        )
+    except (OperationCanceled, KeyboardInterrupt) as error:
+        raise _outcome_unknown_cancelled(error) from None
+    except PubanonError as error:
+        push_error = error
+    try:
+        remote = _host.ls_remote(destination, ctx.paths, ctx.project.name)
+    except (OperationCanceled, KeyboardInterrupt) as error:
+        raise _outcome_unknown_cancelled(error) from None
+    except PubanonError as read_error:
+        facts = [read_error.render()]
+        if push_error is not None:
+            facts.insert(0, push_error.render())
+        raise PubanonError(
+            'the outcome of the last publication is unknown',
+            fact='; '.join(facts),
+            recovery='pubanon publish --resolve',
+        ) from read_error
+    if _settle(ctx, remote, push_error) == 'not-pushed':
+        raise PubanonError(
+            'The repository still points to the previous published snapshot; '
+            'the prepared snapshot is available',
+            recovery='rerun pubanon publish',
+        )
+
+
+def _withdrawal_stop_fact(fact: str, withdrawal: _WithdrawalReview | None) -> str:
+    """Report the approved pages' current outcomes before any push attempt."""
+    outcomes = (
+        'No release pages were approved or deleted.'
+        if withdrawal is None
+        else _withdraw.page_outcome_text(withdrawal.outcomes)
+    )
+    return '\n'.join(filter(None, (fact, 'No push was attempted.', outcomes)))
+
+
 def empty_destination_fact(owner: str, repo: str) -> str:
     """Explain an empty final repository that already has saved published history."""
     return (
@@ -1132,9 +1305,24 @@ def _verify_remote(record: CandidateRecord, remote: RemoteRefs) -> None:
         )
 
 
-def _verify_for_publish(ctx: PublishContext) -> _Verified:
+def _delete_approved_pages(
+    ctx: PublishContext, dest: Destination, withdrawal: _WithdrawalReview
+) -> _WithdrawalReview:
+    """Sync the description and recheck refs, rules and pages before deleting anything."""
+    with _withdraw.before_withdrawal_push(withdrawal.outcomes):
+        _sync_description(ctx, dest)
+        _withdraw.require_local_published_refs(ctx.paths, ctx.project.name, ctx.record)
+        _verify_remote(ctx.record, _host.ls_remote(dest, ctx.paths, ctx.project.name))
+    tags = withdrawal.line.withdrawn_tags
+    _withdraw.recheck_before_deletion(dest, withdrawal.pages, tags, withdrawal.outcomes)
+    outcomes = _withdraw.delete_withdrawn_pages(dest, withdrawal.pages, tags)
+    return replace(withdrawal, outcomes=outcomes)
+
+
+def _verify_for_publish(ctx: PublishContext) -> Destination:
     """Re-prove the closed publication verification list in order."""
-    if _records.rewrite_path(ctx.paths, ctx.project.name).exists():
+    _withdrawals.refuse_withdrawn_candidate(ctx.paths, ctx.project.name, ctx.record)
+    if _records.load_rewrite(ctx.paths, ctx.project.name) is not None:
         raise PubanonError(
             'rewrite completion is pending',
             recovery=project_command(
@@ -1144,6 +1332,8 @@ def _verify_for_publish(ctx: PublishContext) -> _Verified:
     verify_retained_candidate(
         ctx.paths, ctx.global_config, ctx.project, ctx.record, env=os.environ
     )
+    if ctx.record.replace_scope == 'withdraw':
+        _withdraw.require_local_published_refs(ctx.paths, ctx.project.name, ctx.record)
     _lifecycle.gate_host_fields(ctx.paths, ctx.global_config, ctx.project)
     _verify_source(ctx)
     destination = _host.verify_destination(ctx.paths, ctx.global_config, ctx.project)
@@ -1155,17 +1345,25 @@ def _verify_for_publish(ctx: PublishContext) -> _Verified:
     remote = _host.ls_remote(destination, ctx.paths, ctx.project.name)
     _verify_remote(ctx.record, remote)
     _refuse_immutable_tag_changes(destination, ctx.record)
-    return _Verified(destination, remote)
+    return destination
 
 
 def publication_next_action(project: ProjectConfig, record: CandidateRecord | None = None) -> str:
     """Choose the next configured observation or lifecycle step after publication.
 
-    A replacement record must contain its completed poststate. Return an empty
-    string when no configured next step exists.
+    Args:
+        project: Project with the visibility, CI and package settings used to
+            choose the next step.
+        record: Published snapshot, or `None` to choose without a version. A
+            replacement must include its completed tip and tag mapping.
+
+    Returns:
+        The suggested command, or an empty string when no step remains.
     """
     version = None
-    if record is not None and record.replaces is not None:
+    if record is not None and record.replaces is None and record.tag_intent:
+        version = _changelog.version_from_tag(record.tag_intent)
+    elif record is not None and record.replaces is not None:
         tip, tags = _records.candidate_poststate(record)
         current = tuple(
             parsed
@@ -1182,9 +1380,14 @@ def report_source_preservation(
 ) -> None:
     """Report recorded source preservation and current local availability.
 
-    `commit` must be a complete publication object ID. Missing provenance or
-    unavailable local recovery produces warning output; successful recovery is
-    not required for this report.
+    Missing provenance or unavailable recovery produces a warning.
+
+    Args:
+        paths: Local publication data locations.
+        project: Registered project name.
+        commit: Full published commit ID.
+        source_tags: Whether local source tags are enabled. Only when disabled
+            does the report state that tags were unchanged.
 
     Raises:
         PubanonError: The saved publication record is unreadable or invalid.
@@ -1215,10 +1418,10 @@ def report_source_preservation(
         detail('Source branches, tags, HEAD, index, and files were not changed.')
 
 
-def _report_publication(ctx: PublishContext) -> None:
+def _report_publication(ctx: PublishContext, withdrawal: _WithdrawalReview | None = None) -> None:
     """Describe completed publication and private preservation."""
     recorded = ctx.record.destination
-    what = escape(ctx.record.tag_intent or 'untagged snapshot')
+    what = _reports.snapshot_tags(ctx.record) or 'untagged snapshot'
     output(
         f'Published {what} to {escape(recorded.owner)}/{escape(recorded.repo)} '
         f'({escape(recorded.visibility)}).',
@@ -1227,7 +1430,17 @@ def _report_publication(ctx: PublishContext) -> None:
     publication = _records.load_publication(ctx.paths, ctx.project.name, ctx.record.commit)
     if publication is not None:
         detail_fields([('Published', display_time(publication.confirmed_at))])
-    if ctx.record.replaces is None:
+    if withdrawal is not None:
+        kept, withdrawn = _withdraw.history_labels(withdrawal.line)
+        fields(
+            [
+                ('Kept', kept),
+                ('Withdrawn', withdrawn),
+                ('New', f'{what} ({ctx.record.commit[:7]})'),
+                ('Deleted pages', _withdraw.page_outcome_text(withdrawal.outcomes) or 'none'),
+            ]
+        )
+    elif ctx.record.replaces is None:
         detail_fields([('Snapshot commit', ctx.record.commit)])
     else:
         corrected = sorted(
@@ -1245,8 +1458,16 @@ def _report_publication(ctx: PublishContext) -> None:
             )
         if ctx.record.replayed:
             rows.append(('Replayed snapshots', str(len(ctx.record.replayed))))
-        moved = ', '.join(escape(tag) for tag in _changed_tags(ctx.record)) or 'none'
-        rows.append(('Moved tags', moved))
+        before = ctx.record.prestate_tags
+        _, after = _records.candidate_poststate(ctx.record)
+        moved = sorted(tag for tag in before.keys() & after.keys() if before[tag] != after[tag])
+        for title, tags in (
+            ('Created tags', sorted(after.keys() - before.keys())),
+            ('Moved tags', moved),
+            ('Removed tags', sorted(before.keys() - after.keys())),
+        ):
+            if tags:
+                rows.append((title, escape(', '.join(tags))))
         rows.append(('Snapshot commit', display_commit(tip)))
         fields(rows)
     report_source_preservation(
@@ -1254,65 +1475,12 @@ def _report_publication(ctx: PublishContext) -> None:
     )
 
 
-def publish(ctx: PublishContext) -> None:
-    """Verify, confirm, and publish one retained candidate.
-
-    Atomically push the exact candidate main and optional tag refs, then read
-    the host to classify the outcome. Confirmed publication updates local
-    published refs and removes the candidate record, preserving inspection
-    copies.
-    An unclassifiable outcome retains evidence for `resolve`.
-
-    The caller must hold the project lock for the complete operation.
-    Cancellation before the push retains the prepared candidate and can retain
-    provisional source bookmarks; cancellation is not a rollback of all local
-    preparation. Cancellation during or after publication can require outcome
-    resolution or status inspection.
-
-    Args:
-        ctx: Publication facts and selected confirmation mode.
-
-    Raises:
-        OperationCanceled: Publication is cancelled with the recovery state
-            described above.
-        PubanonError: Verification, confirmation, push, or finalization fails.
-            Publication may already have landed; use the reported recovery
-            action before retrying.
-    """
-    _candidate.require_known_outcome(ctx.record)
+def _complete_publication(
+    ctx: PublishContext, page: _releases.PagePlan, withdrawal: _WithdrawalReview | None
+) -> None:
+    """Report the settled publication and complete its approved release page."""
     try:
-        verified = _verify_for_publish(ctx)
-        page = _releases.plan_publication_page(
-            ctx.paths, ctx.global_config, ctx.project, ctx.record, ctx.release_page
-        )
-        _verify_publication_route(ctx)
-        ctx = _preserve_source(ctx)
-        ctx = _preserve_replayed_sources(ctx)
-        _history.preserve_previous_tip(ctx.paths, ctx.project.name, ctx.record)
-        _review_publication(ctx, verified, page)
-        if ctx.project.ci_workflow and ctx.project.publication_route != 'direct':
-            _require_stage_ci(ctx, _records.candidate_tip(ctx.record))
-    except (OperationCanceled, KeyboardInterrupt) as error:
-        raise PublicationCanceled(
-            'Canceled. Nothing was published.',
-            fact='The prepared snapshot is kept.',
-            recovery='pubanon publish',
-        ) from error
-    except (OSError, PubanonError) as error:
-        failure = error if isinstance(error, PubanonError) else PubanonError(str(error))
-        retained = (
-            'Nothing was published. No push was attempted; snapshot recovery information and any '
-            'source bookmark are retained. '
-            f'Source repository: {escape(path_text(ctx.project.source_path))}'
-        )
-        failure.fact = f'{retained}\n{failure.fact}' if failure.fact else retained
-        if failure.recovery is None:
-            failure.recovery = 'Correct the reported problem, then retry pubanon publish.'
-        raise failure from None
-    _sync_description(ctx, verified.destination)
-    _push_candidate(ctx, verified)
-    try:
-        _report_publication(ctx)
+        _report_publication(ctx, withdrawal)
     except (OperationCanceled, KeyboardInterrupt) as error:
         raise _publication_cancelled(
             error,
@@ -1332,6 +1500,84 @@ def publish(ctx: PublishContext) -> None:
         _releases.show_page_plan(page, published=True)
     output()
     next_step(publication_next_action(ctx.project, ctx.record))
+
+
+def publish(
+    ctx: PublishContext, *, load_page_request: Callable[[], _releases.PageRequest] | None = None
+) -> None:
+    """Verify, confirm, and publish one retained candidate.
+
+    Hold the project lock throughout. Before the atomic push of main and any
+    tags, publication can update the repository description or, for a
+    withdrawal, delete approved release pages. Those changes persist even if
+    the push fails. Cancellation before the push retains the candidate and can
+    leave provisional source bookmarks.
+
+    Read the host to determine the push outcome. An unknown outcome retains
+    evidence for `resolve`. Confirmed publication updates local published refs
+    and removes the candidate record, preserving inspection copies. Creating a
+    release page or updating its notes can fail independently after that.
+
+    Args:
+        ctx: Publication facts and selected confirmation mode.
+        load_page_request: Read page options and notes for this invocation once
+            after checking the outcome and approval mode. When omitted, use the
+            page request already in the context.
+
+    Raises:
+        OperationCanceled: Publication is cancelled with the recovery state
+            described above.
+        PubanonError: Verification, confirmation, host changes, the push, local
+            finalization, or page work fails. Publication may already have
+            landed. Follow the reported recovery action before retrying.
+    """
+    ctx = _publication_inputs(ctx, load_page_request)
+    withdrawal = None
+    try:
+        destination = _verify_for_publish(ctx)
+        if ctx.record.replace_scope == 'withdraw':
+            withdrawal = _prepare_withdrawal_review(ctx, destination)
+            _withdraw.require_no_blocking_rules(destination)
+        ctx, page = _confirm_publication(ctx, destination, withdrawal)
+    except (OperationCanceled, KeyboardInterrupt) as error:
+        fact = 'The prepared snapshot is kept.'
+        if withdrawal is not None:
+            fact = _withdrawal_stop_fact(fact, withdrawal)
+        raise PublicationCanceled(
+            'Canceled. Nothing was published.',
+            fact=fact,
+            recovery='pubanon publish',
+        ) from error
+    except (OSError, PubanonError) as error:
+        failure = error if isinstance(error, PubanonError) else PubanonError(str(error))
+        if ctx.record.replace_scope == 'withdraw':
+            retained = _withdrawal_stop_fact(
+                'Snapshot recovery information and any source bookmark are retained. '
+                f'Source repository: {escape(path_text(ctx.project.source_path))}',
+                withdrawal,
+            )
+        else:
+            retained = (
+                'Nothing was published. No push was attempted; snapshot recovery information and '
+                'any source bookmark are retained. '
+                f'Source repository: {escape(path_text(ctx.project.source_path))}'
+            )
+        failure.fact = f'{retained}\n{failure.fact}' if failure.fact else retained
+        if failure.recovery is None:
+            failure.recovery = 'Correct the reported problem, then retry pubanon publish.'
+        raise failure from None
+    if withdrawal is None:
+        _sync_description(ctx, destination)
+    else:
+        withdrawal = _delete_approved_pages(ctx, destination, withdrawal)
+    try:
+        _push_candidate(ctx, destination)
+        _complete_publication(ctx, page, withdrawal)
+    except PubanonError as error:
+        if withdrawal is not None:
+            outcomes = _withdraw.page_outcome_text(withdrawal.outcomes)
+            error.fact = '\n'.join(filter(None, (error.fact, outcomes))) or None
+        raise
 
 
 def resolve(ctx: PublishContext) -> str:
@@ -1381,7 +1627,7 @@ def sync(ctx: SyncContext) -> None:
     Return without pushing when the host already matches. Otherwise audit
     retained history, obtain any required historical-exposure acknowledgment,
     and atomically push missing managed refs. Local published refs and any
-    retained candidate are preserved; exposure acknowledgment may update
+    retained candidate are preserved. Exposure acknowledgment may update
     project configuration.
 
     The caller must hold the project lock for the complete operation.
@@ -1390,10 +1636,13 @@ def sync(ctx: SyncContext) -> None:
         ctx: Local publication facts and selected confirmation mode.
 
     Raises:
-        PubanonError: Candidate recovery is required, history or host
-            verification fails, confirmation is refused, or restoration cannot
-            be verified. A failed post-push verification may follow a
-            successful host update.
+        OperationCanceled: The operator declines or interrupts a prompt.
+            Nothing was pushed. An earlier acknowledgment may be saved.
+        KeyboardInterrupt: Saving the exposure acknowledgment was interrupted
+            before replacing the project configuration.
+        PubanonError: Candidate recovery is required, history or host checks
+            fail, or restoration cannot be completed or verified. A failed
+            verification after the push can follow a successful host update.
     """
     record = load_candidate(ctx.paths, ctx.project.name)
     _candidate.require_known_outcome(record)
@@ -1413,7 +1662,15 @@ def sync(ctx: SyncContext) -> None:
         return
     _verify_sync_prefix(ctx, local_main, local_tags, remote)
 
-    args = _sync_args(local_main, local_tags, remote)
+    missing_tags = {tag: oid for tag, oid in local_tags.items() if tag not in remote.tags}
+    _withdrawals.refuse_withdrawn_tag_changes(
+        ctx.paths,
+        ctx.project.name,
+        destination.owner,
+        destination.repo,
+        {tag: (None, oid) for tag, oid in missing_tags.items()},
+    )
+    args = _sync_args(local_main, missing_tags, remote.main)
     _audit_sync(ctx, local_main, local_tags, remote)
     heading(
         f'Restore {escape(destination.owner)}/{escape(destination.repo)} '
@@ -1450,7 +1707,7 @@ def sync(ctx: SyncContext) -> None:
             ),
             (
                 'Tags to restore',
-                escape(', '.join(sorted(local_tags.keys() - remote.tags.keys())) or 'none'),
+                escape(', '.join(sorted(missing_tags)) or 'none'),
             ),
             ('Checked', 'published history content and identity'),
         ]
@@ -1474,6 +1731,8 @@ def sync(ctx: SyncContext) -> None:
         f'{escape(destination.owner)}/{escape(destination.repo)}?'
     ):
         raise OperationCanceled('Canceled. Nothing was pushed.')
+    if not ctx.yes:
+        _host.verify_destination(ctx.paths, ctx.global_config, ctx.project)
     _host.push(destination, store_path(ctx.paths, ctx.project.name), args)
     readback = _host.ls_remote(destination, ctx.paths, ctx.project.name)
     if readback != expected:

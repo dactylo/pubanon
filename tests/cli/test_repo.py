@@ -3,6 +3,7 @@ from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 from typing import Never, assert_type
+from unittest.mock import Mock
 
 import pytest
 
@@ -13,16 +14,18 @@ from pubanon import (
 from pubanon._errors import ObservationTimeoutError, PubanonError
 from pubanon._gate import RuleClass
 from pubanon._remote import _host, _lifecycle, _package, _publish, _repair
-from pubanon._snapshots import _audit, _candidate, _store
+from pubanon._snapshots import _audit, _candidate, _discard, _store
 from tests._cli import (
     prepare,
     published_package_reveal_context,
     record_published_main,
     stub_remote,
 )
-from tests._git import git_env
+from tests._git import git_bytes, git_env
 from tests._setup import configure
 from tests.cli.test_prepare import replacement_context
+from tests.remote.test_publish import new_host, remote_ref
+from tests.snapshots.test_candidate import record_withdrawn_name
 
 
 @pytest.mark.parametrize(
@@ -96,6 +99,7 @@ def test_repo_ref_diagnostics_preserve_effective_terms(
 ) -> None:
     argv = ['repo', 'verify', '--project', 'demo']
     term = 'private-ref-name'
+    remote_commit = '1' * 40
     source = make_repo(files={'README.md': 'public\n'})
     paths, global_config, project = configure(tmp_path, monkeypatch, source)
     project = replace(project, extra_terms=(term,))
@@ -153,7 +157,7 @@ def test_repo_ref_diagnostics_preserve_effective_terms(
     ) -> _host.RemoteRefs:
         return _host.RemoteRefs(
             None,
-            {'unchanged': commit, f'{term}-remote': commit, f'{term}-changed': '1' * 40},
+            {'unchanged': commit, f'{term}-remote': commit, f'{term}-changed': remote_commit},
         )
 
     monkeypatch.setattr(_host, 'verify_destination', _verified_destination)
@@ -162,7 +166,14 @@ def test_repo_ref_diagnostics_preserve_effective_terms(
     assert _cli.main(argv) == 1
     captured = capsys.readouterr()
     rendered = captured.out + captured.err
-    assert term in rendered
+    expected = next(line for line in rendered.splitlines() if line.strip().startswith('Expected:'))
+    found = next(line for line in rendered.splitlines() if line.strip().startswith('Found:'))
+    assert f'{term}-local={commit}' in expected
+    assert f'{term}-changed={commit}' in expected
+    assert f'{term}-remote' not in expected
+    assert f'{term}-remote={commit}' in found
+    assert f'{term}-changed={remote_commit}' in found
+    assert f'{term}-local' not in found
 
 
 def test_repo_refuses_missing_store_without_creating_it(
@@ -508,7 +519,7 @@ def test_repo_reveal_renders_package_timeout(
     assert 'Next: rerun pubanon repo reveal --project=demo' in result.err
     assert 'Traceback' not in rendered
     assert private not in rendered
-    assert 'Repository is public and verified.' not in result.out
+    assert f'Made {project.owner}/{project.repo} public.' not in result.out
     assert _config.load_project(paths, project.name).visibility == 'private'
 
 
@@ -771,3 +782,77 @@ def test_repo_verify_reports_matching_declared_settings(
     assert 'Expected refs:' not in output
     assert _cli.main(['repo', 'verify', '--project', project.name, '--verbose']) == 0
     assert 'Expected refs:' in capsys.readouterr().out
+
+
+def test_withdrawn_tag_reappearing_through_restore(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = make_repo(files={'README.md': 'public\n'})
+    paths, project, record = prepare(tmp_path, source, monkeypatch, version='3.5.0')
+    record_published_main(paths, project, record)
+    _discard.discard(paths, project.name, force=False)
+    record_withdrawn_name(paths, project, 'v3.4.0')
+    tag_ref = 'refs/tags/v3.4.0'
+    store = _store.candidate_store_path(paths, project.name)
+    host = new_host(tmp_path)
+    git_bytes(store, 'push', str(host), 'refs/heads/main')
+    git_bytes(host, 'update-ref', tag_ref, record.commit)
+    destination = _host.Destination(
+        'github', project.owner, project.repo, str(host), 'anonymous-account', project.visibility
+    )
+    settings = _host.SettingsFacts(
+        '', 'main', issues=True, wiki=False, projects=False, pull_requests=False, discussions=False
+    )
+    monkeypatch.setattr(_host, 'verify_destination', Mock(return_value=destination))
+    monkeypatch.setattr(_host, 'repository_settings', Mock(return_value=settings))
+    project_args = ['--project', project.name]
+    capsys.readouterr()
+
+    assert _cli.main(['repo', 'verify', *project_args]) == 1
+    drift = capsys.readouterr().err
+    assert 'Saved snapshot history differs from GitHub.' in drift
+    assert 'v3.4.0' in drift
+    assert _cli.main(['repo', 'restore', '--to', 'local', *project_args, '--yes']) == 0
+    assert remote_ref(store, tag_ref) == record.commit
+    capsys.readouterr()
+    assert _cli.main(['repo', 'verify', *project_args]) == 0
+    assert 'matches saved published history' in capsys.readouterr().out
+
+    page_lookup = Mock(return_value=None)
+    monkeypatch.setattr(_host, 'read_release', page_lookup)
+    monkeypatch.setattr(_host, 'all_releases', Mock(return_value=()))
+    host_write = Mock(side_effect=PubanonError('unexpected host write'))
+    monkeypatch.setattr(_host, 'create_release', host_write)
+    monkeypatch.setattr(_host, 'edit_release', host_write)
+    monkeypatch.setattr(_host, 'push', host_write)
+    release_args = ['v3.4.0', '--title', 'New title', *project_args, '--yes']
+    create_status = _cli.main(['release', 'create', *release_args])
+    create_error = capsys.readouterr().err
+    page_lookup.return_value = _host.GitHubRelease(
+        'v3.4.0', 'Old title', '', 'https://example.invalid/page', draft=False, prerelease=False
+    )
+    edit_status = _cli.main(['release', 'edit', *release_args])
+    edit_error = capsys.readouterr().err
+
+    git_bytes(host, 'update-ref', '-d', tag_ref)
+    confirm = Mock(return_value=True)
+    monkeypatch.setattr(_publish, 'confirm', confirm)
+    restore_status = _cli.main(['repo', 'restore', '--to', 'remote', *project_args])
+    restore_error = capsys.readouterr().err
+
+    refusal = (
+        f'error: v3.4.0 was withdrawn from {project.owner}/{project.repo}; '
+        'a withdrawn version cannot be published again'
+    )
+    assert (create_status, edit_status, restore_status) == (1, 1, 1)
+    assert [error.splitlines()[0] for error in (create_error, edit_error, restore_error)] == [
+        refusal,
+        refusal,
+        refusal,
+    ]
+    host_write.assert_not_called()
+    confirm.assert_not_called()
+    assert remote_ref(host, tag_ref) is None

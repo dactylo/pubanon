@@ -10,20 +10,13 @@ from typing import TextIO, cast
 _WINDOWS = sys.platform == 'win32'
 
 
-def _is_downstream_closure(error: OSError, *, windows: bool | None = None) -> bool:
-    """Report whether a write or flush failed because its reader closed."""
-    on_windows = _WINDOWS if windows is None else windows
-    return isinstance(error, BrokenPipeError) or (on_windows and error.errno == errno.EINVAL)
-
-
 class _ClosableTextOutput:
     """Discard writes after the wrapped stream's downstream reader closes."""
 
-    def __init__(self, stream: TextIO, *, windows: bool | None = None) -> None:
-        """Wrap a text stream with optional Windows error handling."""
+    def __init__(self, stream: TextIO) -> None:
+        """Wrap a text stream and track downstream closure."""
         self._closed_downstream = False
         self._stream = stream
-        self._windows = windows
 
     def __getattr__(self, name: str) -> object:
         """Return an attribute of the wrapped stream."""
@@ -45,7 +38,7 @@ class _ClosableTextOutput:
         try:
             self._stream.flush()
         except OSError as error:
-            if not _is_downstream_closure(error, windows=self._windows):
+            if not _is_downstream_closure(error):
                 raise
             self._closed_downstream = True
 
@@ -66,7 +59,7 @@ class _ClosableTextOutput:
         try:
             return self._stream.write(text)
         except OSError as error:
-            if not _is_downstream_closure(error, windows=self._windows):
+            if not _is_downstream_closure(error):
                 raise
             self._closed_downstream = True
             return len(text)
@@ -86,6 +79,11 @@ class _ClosableTextOutput:
             self.write(line)
             if self._closed_downstream:
                 return
+
+
+def _is_downstream_closure(error: OSError) -> bool:
+    """Report whether a write or flush failed because its reader closed."""
+    return isinstance(error, BrokenPipeError) or (_WINDOWS and error.errno == errno.EINVAL)
 
 
 def _null_text_stream() -> TextIO:

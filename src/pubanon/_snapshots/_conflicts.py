@@ -8,7 +8,7 @@ import tempfile
 import tomllib
 from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Literal, cast
+from typing import cast
 
 from pubanon import _filesystem, _windows_fs
 from pubanon._errors import PubanonError
@@ -38,11 +38,15 @@ _STAGE_FIELDS = 3
 
 @dataclass(frozen=True)
 class MergeResult:
-    """Retain the merged tree and structured diagnostics with authoritative exit status.
+    """Describe a merge tree and its conflict diagnostics.
 
-    Parsed entries have no frozen decisions until `expand_conflicts` examines
-    the saved Git objects. A conflicted result can have no representable
-    groups.
+    Attributes:
+        tree: Git object ID of the merged tree.
+        conflicted: Whether the merge conflicted. When parsed from Git, this is
+            exit status 1, and it decides the outcome even when no groups could
+            be represented.
+        conflicts: Diagnostic groups. Groups parsed from Git have no decision
+            paths until `expand_conflicts` examines the saved objects.
     """
 
     tree: str
@@ -79,7 +83,7 @@ def _open_directory(path: Path, *, trusted_parent: Path) -> int:
 
 
 def _check_directory(path: Path, *, trusted_parent: Path) -> None:
-    """Validate plain directory components with the host's no-follow mechanism."""
+    """Validate plain directory components without following links on the host."""
     if sys.platform == 'win32':
         _windows_fs.check_directory(path)
     else:
@@ -104,7 +108,14 @@ def _decision(value: object, expected_path: str) -> Resolution:
     if value.get('path') != expected_path:
         raise PubanonError('manifest conflict decision paths changed')
     if set(value) == {'path', 'rename'} and isinstance(value['rename'], str):
-        return Resolution((expected_path,), 'rename', _path(value['rename'].encode()))
+        destination = _path(value['rename'].encode())
+        if destination == expected_path:
+            raise PubanonError(
+                'rename destination is the original path',
+                fact=f'path: {escape(expected_path)}',
+                recovery='set action = "keep" instead, then run pubanon prepare --continue',
+            )
+        return Resolution((expected_path,), 'rename', destination)
     if (
         set(value) != {'path', 'action'}
         or not isinstance(value['action'], str)
@@ -114,7 +125,7 @@ def _decision(value: object, expected_path: str) -> Resolution:
             'manifest contains an unresolved or unknown action',
             fact=f'path: {escape(expected_path)}',
         )
-    action: Literal['keep', 'delete'] = 'keep' if value['action'] == 'keep' else 'delete'
+    action = 'keep' if value['action'] == 'keep' else 'delete'
     return Resolution((expected_path,), action)
 
 
@@ -271,7 +282,7 @@ def _stage(raw: bytes) -> ConflictStage:
     if not separator or len(fields) != _STAGE_FIELDS or fields[2] not in {b'1', b'2', b'3'}:
         raise PubanonError('Git returned a malformed merge stage')
     path = _path(raw_path)
-    stage: Literal[1, 2, 3] = 1 if fields[2] == b'1' else 2 if fields[2] == b'2' else 3
+    stage = 1 if fields[2] == b'1' else 2 if fields[2] == b'2' else 3
     return ConflictStage(path, tree_mode(fields[0], path), _oid(fields[1]), stage)
 
 
@@ -340,10 +351,7 @@ def _resolved_entries(
             decision.paths[0] in text_paths
             and entry.kind == 'blob'
             and b'\0' not in entry.data
-            and any(
-                line.startswith((b'<<<<<<<', b'=======', b'>>>>>>>', b'|||||||'))
-                for line in entry.data.splitlines()
-            )
+            and any(line.startswith((b'<<<<<<<', b'>>>>>>>')) for line in entry.data.splitlines())
         ):
             raise PubanonError(
                 'resolution still contains conflict markers', fact=f'path: {escape(path)}'
@@ -493,6 +501,10 @@ def expand_conflicts(store: Path, result: MergeResult) -> tuple[ConflictEntry, .
     Diagnostic groups are unchanged. Empty or unrepresentable conflicts are
     refused before callers can save a durable pause.
 
+    Returns:
+        Conflict groups in merge order with decision paths sorted by filesystem
+        bytes within each group, or an empty tuple for a clean merge.
+
     Raises:
         PubanonError: Merged objects cannot be read or conflicts have no safe
             representable decisions.
@@ -545,17 +557,23 @@ def _validate_pause(store: Path, pause: RewritePause) -> Snapshot:
 
 
 def export_conflicts(store: Path, directory: Path, pause: RewritePause) -> None:
-    """Replace the owned rewrite export from saved objects and write its manifest last.
+    """Replace the private conflict export and write its manifest last.
 
-    The caller supplies only its private rewrite directory, never a source or
-    store worktree. Re-export discards partial exports from the exporting
-    phase.
-    A successful return includes a flushed manifest and directory entry.
-    The caller must hold the project lock for the complete operation.
+    Hold the project lock throughout the export. A successful return includes a
+    flushed manifest and directory entry.
+
+    Args:
+        store: Bare store containing the frozen objects.
+        directory: Private rewrite export directory owned by this project.
+            Re-export discards existing contents. Never pass a source or store
+            worktree.
+        pause: Saved conflict state to reconstruct.
 
     Raises:
         PubanonError: Frozen evidence, directory safety, object reads, or
             durable export fails. A partial export may remain.
+        KeyboardInterrupt: Export was interrupted. The directory can contain
+            files without a completed manifest.
     """
     snapshot = _validate_pause(store, pause)
     versions = _versions(pause)

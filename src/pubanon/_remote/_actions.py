@@ -2,7 +2,7 @@
 
 import re
 from bisect import bisect_left, bisect_right
-from collections.abc import Collection, Iterable, Mapping, Sequence
+from collections.abc import Collection, Generator, Iterable, Mapping, Sequence
 from typing import NamedTuple
 
 from pubanon import _history_output
@@ -29,8 +29,8 @@ _ESCAPE_SEQUENCE = re.compile(
     rb'|[PX^_][^\x1b]*\x1b\\|[ -/]*[0-~])'
 )
 _HEADLINES = {
-    RuleClass.IDENTITY_CRITICAL: 'Sensitive terms in Actions logs',
-    RuleClass.HYGIENE: 'Policy terms in Actions logs',
+    RuleClass.IDENTITY_CRITICAL: 'Sensitive terms in Actions logs and metadata',
+    RuleClass.HYGIENE: 'Policy terms in Actions logs and metadata',
 }
 _REVEAL_COMMAND = 'pubanon repo reveal'
 
@@ -107,7 +107,7 @@ def _outcomes(runs: Sequence[int], sent: Sequence[int], verified: Sequence[int])
     )
 
 
-def _plain_chunks(data: bytes) -> Iterable[tuple[int, bytes]]:
+def _plain_chunks(data: bytes) -> Generator[tuple[int, bytes]]:
     """Yield nonempty content spans and their offsets with terminal escapes removed."""
     start = 0
     for match in _ESCAPE_SEQUENCE.finditer(data):
@@ -154,7 +154,7 @@ def _log_lines(log: bytes, hit: GateHit) -> tuple[int, ...]:
 
 
 def _matches(unit: str, data: bytes, rules: Mapping[RuleClass, Collection[str]]) -> list[GateHit]:
-    """Match content with and without terminal escape sequences, once per term."""
+    """Match raw and escape-stripped content once per rule class and term."""
     hits = gate_unit(unit, data, rules)
     stripped = b''.join(chunk for _source, chunk in _plain_chunks(data))
     if stripped != data:
@@ -166,7 +166,7 @@ def _matches(unit: str, data: bytes, rules: Mapping[RuleClass, Collection[str]])
 
 
 def _read_log(coordinates: tuple[str, str], job: ActionsJob, command: str) -> bytes | None:
-    """Return a job's log, or None when the job never started or its log is gone."""
+    """Return a job's log, or `None` when the job never started or its log is gone."""
     owner, repo = coordinates
     log = _host.job_log(owner, repo, job.identifier, command=command)
     if isinstance(log, bytes):
@@ -340,7 +340,7 @@ def cancel_message(deleted: Sequence[int]) -> str:
 
 
 def _deletion_chosen(review: _ActionsReview, runs: Sequence[int], *, cancelable: bool) -> bool:
-    """Ask whether to delete the matching runs' logs; True only after confirmation."""
+    """Return `True` only if the user agrees to delete logs for the matching runs."""
     choices = ['delete', 'keep', 'cancel'] if cancelable else ['delete', 'keep']
     names = {run.identifier: run.workflow for run in review.runs}
     listing = '; '.join(f'{run}, {escape(names[run])}' for run in runs)
@@ -348,7 +348,9 @@ def _deletion_chosen(review: _ActionsReview, runs: Sequence[int], *, cancelable:
     try:
         choice = ask('What should happen to these logs?', choices=choices)
         if choice == 'delete' and any(item.job is None for item in review.findings):
-            output('Run and runner details stay; deleting logs cannot remove them.')
+            output(
+                'Run details, job names and runner details stay. Deleting logs cannot remove them.'
+            )
         confirmed = choice == 'delete' and confirm(
             f'Delete the logs of {count} ({listing})? This cannot be undone.'
         )
@@ -476,16 +478,16 @@ def offer_log_deletion(
 
 
 def require_unchanged(review: _ActionsReview) -> None:
-    """Refuse when runs, attempts, statuses, or jobs differ from a review.
+    """Check run IDs, attempts, statuses and job IDs against a review.
 
-    Separate requests cannot give an atomic view: a run that starts after this
-    read is not checked.
+    This does not compare other metadata or reread logs. A run that starts
+    after this read is not checked.
 
     Args:
         review: Completed Actions check to compare with.
 
     Raises:
-        PubanonError: GitHub's runs or jobs differ, or a read fails.
+        PubanonError: The compared values differ or a read fails.
     """
     owner, repo = review.coordinates
     runs = _host.actions_runs(owner, repo, command=review.command)
@@ -503,11 +505,11 @@ def check(
     *,
     command: str = _REVEAL_COMMAND,
 ) -> _ActionsReview:
-    """Read and match every run's details, every job's runner, and every job log.
+    """Check run details, job names, runners and job logs for configured terms.
 
     Logs stay in memory and are never printed or saved. A job that ran must
-    yield a log, or a log that GitHub's API reports missing while the job
-    itself still reads back unchanged under the configured account.
+    yield a nonempty log unless the GitHub API reports it missing, the job
+    reads back unchanged and the configured account is confirmed.
 
     Args:
         coordinates: Configured repository owner and name.
@@ -516,7 +518,8 @@ def check(
         command: Command that reruns the check, named in recovery text.
 
     Returns:
-        The complete review, confirmed unchanged by a second read.
+        The findings and reviewed inventory. A second read confirms run IDs,
+        attempts, statuses and job IDs only.
 
     Raises:
         PubanonError: A run is unfinished, a read fails or is invalid, a log
@@ -541,6 +544,10 @@ def check(
     read: set[int] = set()
     gone = 0
     for job in jobs:
+        findings.extend(
+            _ActionsFinding(job.run, _job_label('job name: ', job, attempts), None, hit, ())
+            for hit in _matches(f'job {job.identifier} name', job.name.encode(), rules)
+        )
         findings.extend(
             _ActionsFinding(job.run, _job_label('runner for job ', job, attempts), None, hit, ())
             for hit in _matches(f'job {job.identifier} runner', job.runner, rules)

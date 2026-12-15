@@ -21,10 +21,6 @@ def _commit_file(repo: Path, path: str, content: str) -> str:
     return (
         git_bytes(
             repo,
-            '-c',
-            'user.name=Test User',
-            '-c',
-            'user.email=test@example.invalid',
             'commit',
             '-qm',
             f'add {path}',
@@ -39,10 +35,6 @@ def _commit_tree(repo: Path, records: bytes) -> str:
     return (
         git_bytes(
             repo,
-            '-c',
-            'user.name=Test User',
-            '-c',
-            'user.email=test@example.invalid',
             'commit-tree',
             tree,
             '-m',
@@ -73,15 +65,12 @@ def _refs(repo: Path) -> dict[str, str]:
 def _source_with_branches(make_repo: Callable[..., Path]) -> Path:
     source = make_repo('backup-source', files={'README.md': 'main\n'})
     env = git_env()
-    identity = ['-c', 'user.name=Test User', '-c', 'user.email=test@example.invalid']
     subprocess.run(['git', '-C', source, 'branch', '-m', 'main'], check=True, env=env)
     subprocess.run(['git', '-C', source, 'tag', 'v0.1.0'], check=True, env=env)
     subprocess.run(['git', '-C', source, 'checkout', '-q', '-b', 'topic'], check=True, env=env)
     (source / 'topic.txt').write_text('topic\n')
     subprocess.run(['git', '-C', source, 'add', 'topic.txt'], check=True, env=env)
-    subprocess.run(
-        ['git', '-C', source, *identity, 'commit', '-qm', 'topic work'], check=True, env=env
-    )
+    subprocess.run(['git', '-C', source, 'commit', '-qm', 'topic work'], check=True, env=env)
     subprocess.run(['git', '-C', source, 'checkout', '-q', 'main'], check=True, env=env)
     return source
 
@@ -157,6 +146,27 @@ def test_documented_bundle_restore_preserves_branches_without_remote(
     assert recovery.source_path == restored.resolve()
 
 
+def test_pin_peels_the_captured_tag_when_the_ref_moves(
+    make_repo: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    repo = make_repo()
+    git_bytes(repo, 'tag', '-a', 'release', '-m', 'original')
+    commit = git_bytes(repo, 'rev-parse', 'HEAD').strip().decode()
+    ref = 'refs/tags/release'
+    tag = git_bytes(repo, 'rev-parse', ref).strip().decode()
+    _commit_file(repo, 'later', 'new content')
+    run_git = _source.run_git
+
+    def _move_tag(args: Sequence[str], **kwargs: Unpack[RunGitOptions]) -> GitResult:
+        result = run_git(args, **kwargs)
+        if args[-1] == ref:
+            git_bytes(repo, 'update-ref', ref, 'HEAD', tag)
+        return result
+
+    monkeypatch.setattr(_source, 'run_git', _move_tag)
+    assert _source.pin(repo, 'release') == _source.PinnedSource(commit, 'ref', ref, tag)
+
+
 def test_pin_records_annotated_tag_name_and_original_oid(
     make_repo: Callable[..., Path],
 ) -> None:
@@ -164,10 +174,6 @@ def test_pin_records_annotated_tag_name_and_original_oid(
     commit = git_bytes(repo, 'rev-parse', 'HEAD').strip().decode()
     git_bytes(
         repo,
-        '-c',
-        'user.name=Test User',
-        '-c',
-        'user.email=test@example.invalid',
         'tag',
         '-a',
         'release',
@@ -445,10 +451,6 @@ def test_snapshot_preserves_blob_bytes_and_exact_file_modes(
     git_bytes(repo, 'update-index', '--chmod=+x', 'script.sh')
     git_bytes(
         repo,
-        '-c',
-        'user.name=Test User',
-        '-c',
-        'user.email=test@example.invalid',
         'commit',
         '--amend',
         '--no-edit',
@@ -709,10 +711,6 @@ def test_source_alternates_recovery_preserves_branches_and_tags(
     git_bytes(source, 'remote', 'remove', 'origin')
     git_bytes(
         source,
-        '-c',
-        'user.name=Test User',
-        '-c',
-        'user.email=test@example.invalid',
         'tag',
         '-a',
         'annotated',
@@ -818,10 +816,6 @@ def test_source_bookmark_preserves_rewritten_commit(make_repo: Callable[..., Pat
     assert git_bytes(repo, 'rev-parse', bookmark.refname).strip().decode() == original
     git_bytes(
         repo,
-        '-c',
-        'user.name=Test User',
-        '-c',
-        'user.email=test@example.invalid',
         'commit',
         '--amend',
         '-qm',

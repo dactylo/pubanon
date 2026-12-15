@@ -2,6 +2,7 @@
 
 import argparse
 import os
+import unicodedata
 from pathlib import Path
 
 from pubanon import _config, _filesystem
@@ -18,6 +19,32 @@ from pubanon._terminal import (
     project_command,
     shell_command,
 )
+
+
+def _check_project_paths(directory: Path, configuration: Path) -> None:
+    """Check the selected names before listing or locking project data."""
+    if directory.is_symlink() or directory.is_junction():
+        raise PubanonError(
+            'project data directory is a symlink or junction',
+            fact=display_path(directory),
+            recovery=(
+                'remove the link or replace it with a real directory, then rerun pubanon forget'
+            ),
+        )
+    for path in (directory, configuration):
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            continue
+        name = unicodedata.normalize('NFC', path.name)
+        if not any(
+            unicodedata.normalize('NFC', entry.name) == name for entry in path.parent.iterdir()
+        ):
+            raise PubanonError(
+                'project name does not match the exact spelling on disk',
+                fact=display_path(path),
+                recovery='check the parent directory and retry with the exact project name',
+            )
 
 
 def _check_worktrees(directory: Path, source: str) -> None:
@@ -67,6 +94,11 @@ def _remove_entries(entries: list[Path]) -> None:
 def command_forget(args: argparse.Namespace) -> None:
     """Preview and remove local project data while retaining its operation lock.
 
+    Args:
+        args: Parsed `forget` options for `project`. `force` bypasses the
+            recovery check for unreadable or unresolved evidence. Only `yes`
+            skips the removal confirmation.
+
     Raises:
         PubanonError: Configuration, retained recovery evidence, or local
             removal cannot be verified or completed.
@@ -79,6 +111,7 @@ def command_forget(args: argparse.Namespace) -> None:
     directory = paths.project_data(name)
     configuration = paths.project_file(name)
     try:
+        _check_project_paths(directory, configuration)
         if (
             _config.registry_source(paths, name) is None
             and not configuration.exists()

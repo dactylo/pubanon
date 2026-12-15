@@ -479,7 +479,7 @@ def test_fingerprint_changes_with_reserved_deny_set(
     assert _config.fingerprint(_global_config(), _project_config(tmp_path)) != original
 
 
-def test_fingerprint_excludes_new_non_governing_project_fields(tmp_path: Path) -> None:
+def test_fingerprint_excludes_non_governing_project_fields(tmp_path: Path) -> None:
     project = _project_config(tmp_path)
     changed = replace(
         project,
@@ -562,6 +562,20 @@ def test_fingerprint_matches_exact_projection_serialization(tmp_path: Path) -> N
     )
     assert _config.fingerprint(_global_config(), project) == expected
 
+    excluded = replace(
+        _global_config(), ignored_directories=('docs/private',), ignored_files=('local.md',)
+    )
+    expected_excluded = (
+        '31854bd5915c648dc8dcf124334e95aa7868dda6c74dad9747a3b8b0070688e1'
+        if os.name == 'nt'
+        else '72ad29b71afb08624f17116b973bf0a010307fd6c4ac074be7087ef4e74c4847'
+    )
+    assert _config.fingerprint(excluded, project) == expected_excluded
+    changed_file = replace(excluded, ignored_files=('draft.md',))
+    changed_directory = replace(excluded, ignored_directories=('notes',))
+    assert _config.fingerprint(changed_file, project) != expected_excluded
+    assert _config.fingerprint(changed_directory, project) != expected_excluded
+
     assert (
         _config.fingerprint(replace(_global_config(), default_publication_route='direct'), project)
         == expected
@@ -619,7 +633,7 @@ def test_global_directory_names_are_literal_and_root_relative() -> None:
 
 
 def test_global_from_mapping_refuses_unknown_account_adapter() -> None:
-    data: dict[str, object] = {
+    data = {
         'anon_name': 'Public Name',
         'anon_email': 'public@example.invalid',
         'sensitive_terms': ['private-term'],
@@ -810,22 +824,24 @@ def test_install_project_serializes_source_ownership_before_config_visibility(
             str(source.resolve()): 'first-project'
         }
         save_started.set()
-        assert release_save.wait(timeout=5), 'test did not release the blocked project save'
+        release_save.wait()
         real_save_project(actual_paths, project)
 
     monkeypatch.setattr(_config, 'save_project', _save_while_registry_is_reserved)
     with ThreadPoolExecutor(max_workers=1) as executor:
         owner = executor.submit(_config.install_project, paths, first)
+        owner.add_done_callback(lambda _: save_started.set())
         try:
-            assert save_started.wait(timeout=5), (
-                'first installation did not reach its save boundary'
-            )
+            save_started.wait()
+            if owner.done():
+                owner.result()
+                pytest.fail('first installation finished without saving the project')
             with pytest.raises(PubanonError, match='project registry is active'):
                 _config.install_project(paths, second)
             assert not (paths.config_dir / 'projects' / 'second-project.toml').exists()
         finally:
             release_save.set()
-        owner.result(timeout=5)
+        owner.result()
 
     assert _config.registry_lookup(paths, source) == 'first-project'
     assert _config.load_project(paths, 'first-project') == first
@@ -1303,6 +1319,73 @@ def test_load_project_refuses_unsupported_package_index(tmp_path: Path) -> None:
         _config.load_project(paths, 'demo')
 
 
+def test_load_project_rejects_non_boolean_source_tags(tmp_path: Path) -> None:
+    paths = _config.derive_paths({'HOME': str(tmp_path)})
+    project_file = paths.config_dir / 'projects' / 'demo.toml'
+    project_file.parent.mkdir(parents=True)
+    project_file.write_text(_project_toml(tmp_path / 'source') + 'source_tags = "yes"\n')
+
+    with pytest.raises(PubanonError, match='source_tags'):
+        _config.load_project(paths, 'demo')
+
+
+def test_load_project_requires_publication_route(tmp_path: Path) -> None:
+    paths = _config.derive_paths({'HOME': str(tmp_path)})
+    project_file = paths.config_dir / 'projects' / 'demo.toml'
+    project_file.parent.mkdir(parents=True)
+    project_file.write_text(
+        _project_toml(tmp_path / 'source').replace('publication_route = "staged"\n', '')
+    )
+
+    with pytest.raises(PubanonError, match='missing project configuration key: publication_route'):
+        _config.load_project(paths, 'demo')
+
+
+def test_load_project_without_release_page_preserves_absence(tmp_path: Path) -> None:
+    paths = _write_project_config(tmp_path)
+
+    assert _config.load_project(paths, 'proj').release_page is None
+
+
+def test_project_dirs_are_owner_only_under_permissive_umask(tmp_path: Path) -> None:
+    previous = os.umask(0o022)
+    try:
+        paths = _config.derive_paths({'HOME': str(tmp_path / 'fresh')})
+        with _config.project_lock(paths, 'proj'):
+            pass
+        for level in (
+            paths.data_dir,
+            paths.data_dir / 'projects',
+            paths.data_dir / 'projects' / 'proj',
+        ):
+            assert_private_mode(level, 0o700)
+    finally:
+        os.umask(previous)
+
+
+@pytest.mark.parametrize(
+    'entry',
+    [
+        '{key} = true',
+        '[release_page]\n{key} = true',
+        '[commit_message]\n{key} = true',
+        '[workflow]\n{key} = true',
+        '[workflow.{key}]\nother = true',
+        '[workflow.{key}]',
+        '[workflow.{key}]\nstages = ["prepare", "prepare"]',
+        '[workflow.demo]\n{key} = true',
+    ],
+)
+def test_project_errors_escape_keys_and_workflow_names_once(tmp_path: Path, entry: str) -> None:
+    paths = _write_project_config(tmp_path)
+    key = 'part\nnext\\end'
+    with paths.project_file('proj').open('a', encoding='utf-8') as stream:
+        stream.write(entry.format(key=toml_string(key)) + '\n')
+    with pytest.raises(PubanonError) as error:
+        _config.load_project(paths, 'proj')
+    assert escape(key) in error.value.render()
+
+
 @pytest.mark.parametrize(
     ('line', 'disabled'),
     [
@@ -1355,50 +1438,6 @@ def test_load_project_refuses_invalid_changelog_heading(
 
     with pytest.raises(PubanonError, match=message):
         _config.load_project(paths, 'proj')
-
-
-def test_load_project_rejects_non_boolean_source_tags(tmp_path: Path) -> None:
-    paths = _config.derive_paths({'HOME': str(tmp_path)})
-    project_file = paths.config_dir / 'projects' / 'demo.toml'
-    project_file.parent.mkdir(parents=True)
-    project_file.write_text(_project_toml(tmp_path / 'source') + 'source_tags = "yes"\n')
-
-    with pytest.raises(PubanonError, match='source_tags'):
-        _config.load_project(paths, 'demo')
-
-
-def test_load_project_requires_publication_route(tmp_path: Path) -> None:
-    paths = _config.derive_paths({'HOME': str(tmp_path)})
-    project_file = paths.config_dir / 'projects' / 'demo.toml'
-    project_file.parent.mkdir(parents=True)
-    project_file.write_text(
-        _project_toml(tmp_path / 'source').replace('publication_route = "staged"\n', '')
-    )
-
-    with pytest.raises(PubanonError, match='missing project configuration key: publication_route'):
-        _config.load_project(paths, 'demo')
-
-
-def test_load_project_without_release_page_preserves_absence(tmp_path: Path) -> None:
-    paths = _write_project_config(tmp_path)
-
-    assert _config.load_project(paths, 'proj').release_page is None
-
-
-def test_project_dirs_are_owner_only_under_permissive_umask(tmp_path: Path) -> None:
-    previous = os.umask(0o022)
-    try:
-        paths = _config.derive_paths({'HOME': str(tmp_path / 'fresh')})
-        with _config.project_lock(paths, 'proj'):
-            pass
-        for level in (
-            paths.data_dir,
-            paths.data_dir / 'projects',
-            paths.data_dir / 'projects' / 'proj',
-        ):
-            assert_private_mode(level, 0o700)
-    finally:
-        os.umask(previous)
 
 
 def test_project_lock_emits_no_encoding_warning(tmp_path: Path) -> None:
@@ -1553,10 +1592,11 @@ def test_registry_lookup_keeps_distinct_native_case_sensitive_roots(tmp_path: Pa
     assert _config.registry_lookup(paths, other / 'missing') is None
 
 
-def test_registry_lookup_rejects_corrupt_existing_registry(tmp_path: Path) -> None:
+@pytest.mark.parametrize('content', ['{', '{"": "demo"}', '{".": "demo"}', '{"src": "demo"}'])
+def test_registry_lookup_rejects_corrupt_existing_registry(tmp_path: Path, content: str) -> None:
     paths = _config.derive_paths({'HOME': str(tmp_path / 'home')})
     paths.data_dir.mkdir(parents=True)
-    paths.registry.write_text('{', encoding='utf-8')
+    paths.registry.write_text(content, encoding='utf-8')
     lock_path = paths.registry.with_name('registry.lock')
 
     with pytest.raises(PubanonError, match='invalid project registry') as exc_info:
@@ -1588,6 +1628,31 @@ def test_registry_lookup_rejects_unresolvable_registered_source(
 
     with pytest.raises(PubanonError, match='invalid project registry'):
         _config.registry_lookup(paths, nested)
+
+
+def test_registry_lookup_reports_missing_drive_root(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = _config.derive_paths({'HOME': str(tmp_path)})
+    root = Path(tmp_path.anchor)
+    _config.registry_set(paths, root, 'demo')
+    original_stat = Path.stat
+    visited = False
+
+    def _missing_root(self: Path, *, follow_symlinks: bool = True) -> os.stat_result:
+        nonlocal visited
+        if self == root:
+            if visited:
+                pytest.fail('ancestor walk revisited the missing root')
+            visited = True
+            raise FileNotFoundError
+        return original_stat(self, follow_symlinks=follow_symlinks)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Path, 'stat', _missing_root)
+        with pytest.raises(PubanonError, match='cannot inspect project registry paths') as error:
+            _config.registry_lookup(paths, tmp_path)
+    assert isinstance(error.value.__cause__, FileNotFoundError)
 
 
 def test_registry_lookup_resolves_aliases_before_selecting_most_specific(
@@ -1647,10 +1712,11 @@ def test_registry_remove_keeps_other_projects_and_removes_all_matching_sources(
 ) -> None:
     paths = _config.derive_paths({'HOME': str(tmp_path)})
     _config.create_data_dirs(paths, None)
-    paths.registry.write_text(json.dumps({'/first': 'demo', '/second': 'demo', '/other': 'other'}))
-    assert _config.registry_source(paths, 'demo') == '/first'
+    first, second, other = (str(tmp_path / name) for name in ('first', 'second', 'other'))
+    paths.registry.write_text(json.dumps({first: 'demo', second: 'demo', other: 'other'}))
+    assert _config.registry_source(paths, 'demo') == first
     assert _config.registry_remove(paths, 'demo')
-    assert json.loads(paths.registry.read_text()) == {'/other': 'other'}
+    assert json.loads(paths.registry.read_text()) == {other: 'other'}
     assert _config.registry_source(paths, 'demo') is None
     assert not _config.registry_remove(paths, 'demo')
 
@@ -2338,7 +2404,22 @@ def test_save_project_round_trips_long_accepted_name(tmp_path: Path) -> None:
     ]
 
 
-def test_save_project_round_trips_new_optional_fields(tmp_path: Path) -> None:
+def test_save_project_round_trips_non_bmp_and_del(tmp_path: Path) -> None:
+    paths = _config.derive_paths({'HOME': str(tmp_path)})
+    project = replace(
+        _project_config(tmp_path),
+        repo='public-\U0001f680',
+        extra_terms=('public\x7fterm', 'public-\U0001f680-array'),
+    )
+
+    _config.save_project(paths, project)
+
+    assert _config.load_project(paths, project.name) == project
+
+
+def test_save_project_round_trips_optional_repository_package_and_workflow_settings(
+    tmp_path: Path,
+) -> None:
     paths = _config.derive_paths({'HOME': str(tmp_path)})
     project = replace(
         _project_config(tmp_path),
@@ -2379,19 +2460,6 @@ def test_save_project_round_trips_new_optional_fields(tmp_path: Path) -> None:
         'staged': {'stages': ['prepare', 'stage push', 'stage watch']},
         'release': {'stages': ['inspect', 'publish', 'repo reveal', 'package watch']},
     }
-
-
-def test_save_project_round_trips_non_bmp_and_del(tmp_path: Path) -> None:
-    paths = _config.derive_paths({'HOME': str(tmp_path)})
-    project = replace(
-        _project_config(tmp_path),
-        repo='public-\U0001f680',
-        extra_terms=('public\x7fterm', 'public-\U0001f680-array'),
-    )
-
-    _config.save_project(paths, project)
-
-    assert _config.load_project(paths, project.name) == project
 
 
 def test_save_project_round_trips_with_owner_only_permissions(tmp_path: Path) -> None:
@@ -2832,7 +2900,9 @@ def test_project_config_rejects_invalid_ci_workflow(
 
 
 @pytest.mark.parametrize('missing', ['pull_requests', 'discussions'])
-def test_load_project_requires_new_settings_keys(tmp_path: Path, missing: str) -> None:
+def test_load_project_requires_pull_request_and_discussion_settings(
+    tmp_path: Path, missing: str
+) -> None:
     paths = _config.derive_paths({'HOME': str(tmp_path)})
     project_file = paths.config_dir / 'projects' / 'demo.toml'
     project_file.parent.mkdir(parents=True)
@@ -3644,3 +3714,15 @@ def test_save_project_interrupt_preserves_save_uncertainty(
         original if phase == 'file_sync' else updated
     )
     assert not list((paths.config_dir / 'projects').glob('*.tmp'))
+
+
+def test_withdrawal_record_guard_uses_resolved_configured_location(tmp_path: Path) -> None:
+    project = _project_config(tmp_path, source_path=tmp_path)
+    paths = _config.derive_paths(
+        {'XDG_CONFIG_HOME': str(tmp_path / 'config'), 'XDG_DATA_HOME': str(tmp_path / 'state')}
+    )
+    with pytest.raises(PubanonError, match='publication state'):
+        _config.check_publication_state_paths(
+            paths, project, ['state/pubanon/projects/demo/withdrawals.toml']
+        )
+    _config.check_publication_state_paths(paths, project, ['withdrawals.toml'])

@@ -4,7 +4,7 @@ from pathlib import Path
 
 import pytest
 
-from pubanon._config import Paths, fingerprint
+from pubanon._config import Paths, fingerprint, load_project, save_project
 from pubanon._errors import OperationCanceled, PubanonError
 from pubanon._remote import _host, _publish, _repair
 from pubanon._run import GitResult
@@ -166,7 +166,7 @@ def test_rebuild_store_restores_current_findings_without_acknowledgment_or_ances
     original_record = record_path.read_bytes()
     assert remote_ref(store, archive_ref) == ctx.record.commit
     destination = _host.verify_destination(ctx.paths, ctx.global_config, ctx.project)
-    before = ctx.project.acknowledged_exposure
+    save_project(ctx.paths, ctx.project)
 
     result = _repair.rebuild_store(
         ctx.paths, (ctx.global_config, ctx.project), destination, yes=True
@@ -176,7 +176,7 @@ def test_rebuild_store_restores_current_findings_without_acknowledgment_or_ances
     assert remote_ref(store, 'refs/heads/main') == restored
     assert any(finding.term == 'Private Person' for finding in result.audit.findings)
     assert not result.audit.identity_problems
-    assert ctx.project.acknowledged_exposure == before == ''
+    assert load_project(ctx.paths, ctx.project.name).acknowledged_exposure == ''
     assert git_command(store, 'for-each-ref', 'refs/pubanon/repair/') == b''
     assert remote_ref(store, 'refs/pubanon/unrelated') == ctx.record.commit
     assert remote_ref(store, archive_ref) == ctx.record.commit
@@ -428,8 +428,9 @@ def test_rebuild_store_refuses_retained_candidate_without_losing_objects(
     assert error.value.recovery == recovery
     if state == _candidate.STATE_RETAINED:
         rendered = error.value.render()
-        assert 'pubanon prepare' in rendered
-        assert 'rebuilds the discarded snapshot' in rendered
+        for choice in ('source', 'version', 'message', 'rewrite'):
+            assert choice in rendered
+        assert rendered.index('source') < rendered.index('pubanon discard')
     assert _records.load_candidate(ctx.paths, ctx.project.name) == record
     assert remote_ref(store, _candidate.CANDIDATE_REF) == record.commit
     git_command(store, 'cat-file', '-e', f'{record.commit}^{{commit}}')

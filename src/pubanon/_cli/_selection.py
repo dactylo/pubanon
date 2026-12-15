@@ -33,6 +33,10 @@ if TYPE_CHECKING:
 
 from pubanon._cli import _context
 
+_SELECTION_CANCELED = (
+    'Canceled. This selection was not saved to the project configuration. '
+    'Any saved preview lists are kept.'
+)
 _UNDECIDED_SHOWN = 5
 
 
@@ -163,7 +167,7 @@ def _policy_decision(
         if decision == 'back':
             return 'back', pattern
         if decision == 'quit':
-            raise OperationCanceled('Canceled. Nothing was saved.')
+            raise OperationCanceled(_SELECTION_CANCELED)
         selected = pattern
         if decision == 'customize':
             selected = ask('Custom pattern')
@@ -218,13 +222,8 @@ def _apply_policy_offers(
         elif decision == 'exclude':
             deny.append(_policy.literal_pattern(path))
         else:
-            raise OperationCanceled('Canceled. Nothing was saved.')
+            raise OperationCanceled(_SELECTION_CANCELED)
     project = replace(project, deny=tuple(deny), secret_exceptions=tuple(exceptions))
-    membership = _policy.evaluate_membership(
-        paths, project.allow, project.deny, global_deny=global_deny
-    )
-    if membership.unmatched:
-        raise PubanonError('project policy still has unmatched paths')
     return _context.ProjectContext(ctx.paths, ctx.global_config, project)
 
 
@@ -244,8 +243,9 @@ def ask_next_group(
         global_deny: Patterns every project excludes.
 
     Returns:
-        `None` when no path is undecided; otherwise the `_policy_decision`
-        result, whose action is `publish`, `deny`, or `back`.
+        The action and pattern, or `None` when no paths remain undecided.
+        Actions `publish` and `deny` use the confirmed pattern. `back` returns
+        the offered pattern.
 
     Raises:
         PubanonError: Input ended or an interactive terminal is unavailable.
@@ -259,7 +259,7 @@ def ask_next_group(
 
 
 def _review_groups(ctx: _context.ProjectContext, paths: list[str]) -> _context.ProjectContext:
-    """Reconsider the selected tree's groups without changing saved configuration."""
+    """Review groups in the selected tree without changing saved configuration."""
     global_deny = _config.global_deny(ctx.global_config)
     eligible = _policy.evaluate_membership(paths, ('**',), (), global_deny=global_deny).allowed
     project = replace(ctx.project, allow=(), deny=())
@@ -288,6 +288,9 @@ def sanitized_snapshot(
 ) -> _source.Snapshot:
     """Retain only paths explicitly allowed after deny precedence.
 
+    Returns:
+        Allowed snapshot entries in their original order.
+
     Raises:
         PubanonError: Selected source paths remain undecided.
     """
@@ -304,16 +307,27 @@ def sanitized_snapshot(
 
 
 def show_new_paths(
-    ctx: _context.ProjectContext, new_paths: list[str], *, show: bool = True
+    ctx: _context.ProjectContext,
+    new_paths: list[str],
+    *,
+    show: bool = True,
+    base_label: str = 'the last release',
 ) -> None:
     """Save every new path and optionally list paths for a later release review.
+
+    Args:
+        ctx: Project that owns the private report.
+        new_paths: Newly included paths in display order.
+        show: List the paths on screen. The full list is saved even when
+            hidden.
+        base_label: Comparison point named in the heading when listing paths.
 
     Raises:
         PubanonError: The complete private path report cannot be saved.
     """
     saved = _save_new_path_list(ctx, new_paths)
     if show:
-        heading('Files not in the last release', separate=True)
+        heading(f'Files not in {base_label}', separate=True)
         for path in new_paths:
             print(f'  {escape(path)}')
         print()
@@ -321,7 +335,12 @@ def show_new_paths(
 
 
 def show_selection(ctx: _context.ProjectContext, paths: list[str]) -> None:
-    """Display and save the exact proposed selection with exclusion reasons.
+    """Show included and excluded files and save only the included paths.
+
+    Args:
+        ctx: Project selection rules, global exclusions and report location.
+        paths: All source paths to classify, including excluded and reserved
+            paths.
 
     Raises:
         PubanonError: Paths remain undecided or the complete private selection
@@ -384,16 +403,27 @@ def show_selection(ctx: _context.ProjectContext, paths: list[str]) -> None:
 def review_selection(
     ctx: _context.ProjectContext, snapshot: _source.Snapshot, *, yes: bool
 ) -> _context.ProjectContext:
-    """Accept or revise file choices before saving the project's selection.
+    """Review file choices and save any accepted changes to project settings.
 
-    Unattended preparation keeps the existing policy-proposal refusals. An
-    interactive cancellation leaves the saved project configuration unchanged.
+    Canceling the review leaves saved settings unchanged. Preview lists already
+    written to disk remain available.
+
+    Args:
+        ctx: Project and global rules to apply.
+        snapshot: Committed entries to review before filtering.
+        yes: Skip interactive review and refuse any selection requiring a new
+            decision.
+
+    Returns:
+        The project context with the accepted selection and any revised rules.
 
     Raises:
         PubanonError: Unattended selection requires new decisions, selection
             reporting or saving fails, or interactive input is unavailable or
             ends.
         OperationCanceled: The review is canceled or interrupted.
+        KeyboardInterrupt: Saving the accepted selection was interrupted before
+            replacing the configuration.
     """
     original = ctx.project
     ctx = _apply_policy_offers(ctx, snapshot, yes=yes)
@@ -403,7 +433,7 @@ def review_selection(
             show_selection(ctx, paths)
             choice = ask('Use this selection?', choices=['continue', 'review', 'quit'])
             if choice == 'quit':
-                raise OperationCanceled('Canceled. Nothing was saved.')
+                raise OperationCanceled(_SELECTION_CANCELED)
             if choice == 'continue':
                 break
             print('Review each group below. Customize takes a pattern to include or exclude.')

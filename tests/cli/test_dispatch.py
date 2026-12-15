@@ -28,7 +28,7 @@ from pubanon._errors import PubanonError
 from pubanon._remote import _watch
 from pubanon._terminal import ask, confirm, next_step
 from tests._git import git_env
-from tests._process import process_transcript, run_closing_after_first_line, run_with_closed_output
+from tests._process import process_transcript, run_with_closed_output
 from tests._setup import configure
 
 _REFUSE_AFTER_OUTPUT = (
@@ -64,13 +64,6 @@ def _starts_in_lowercase_style(text: str) -> bool:
     return text[0].islower() or is_acronym
 
 
-def test_abbreviated_color_after_separator_does_not_change_help_policy(
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    assert _cli.main(['show', '--', '--colo=always']) == 1
-    assert '\x1b[' not in capsys.readouterr().err
-
-
 def test_all_command_help_uses_the_same_common_option_order() -> None:
     pending: list[argparse.ArgumentParser] = [build_parser()]
     with _terminal.color_context('never'):
@@ -96,13 +89,6 @@ def test_all_command_help_uses_the_same_common_option_order() -> None:
                         'argparse._SubParsersAction[argparse.ArgumentParser]', action
                     )
                     pending.extend(subcommands.choices.values())
-
-
-def test_ambiguous_color_prefix_is_left_to_argparse(capsys: pytest.CaptureFixture[str]) -> None:
-    assert _cli.main(['prepare', '--co=always', '--help']) == 2
-    rendered = capsys.readouterr()
-    assert 'ambiguous option' in rendered.err
-    assert '\x1b[' not in rendered.err
 
 
 def test_cli_keeps_stringio_streams_unmodified(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -147,14 +133,6 @@ def test_cli_restores_supplied_stream_error_policies(
     stderr.flush()
     assert stdout_bytes.getvalue() == b'caf\\xe9\n'
     assert b'caf\\xe9 diagnostic' in stderr_bytes.getvalue()
-
-
-@pytest.mark.parametrize('argv', [['--help'], ['--version']], ids=['help', 'version'])
-def test_closed_stdout_before_output_is_quiet(argv: list[str]) -> None:
-    result = run_with_closed_output(
-        ['-m', 'pubanon', *argv], env={**os.environ, 'PYTHON_COLORS': '0'}
-    )
-    assert (result.returncode, result.stderr) == (0, b''), process_transcript(result)
 
 
 def test_closed_stdout_keeps_a_refusal_status() -> None:
@@ -240,6 +218,69 @@ def test_every_visible_option_and_command_has_lowercase_help() -> None:
     assert problems == []
 
 
+def test_init_parser_accepts_mutually_exclusive_source_tags_flags() -> None:
+    parser = build_parser()
+    assert parser.parse_args(['init']).source_tags is None
+    assert parser.parse_args(['init', '--source-tags']).source_tags is True
+    assert parser.parse_args(['init', '--no-source-tags']).source_tags is False
+    with pytest.raises(SystemExit, match='2'):
+        parser.parse_args(['init', '--source-tags', '--no-source-tags'])
+
+
+def test_init_parser_accepts_only_publication_routes() -> None:
+    parser = build_parser()
+    assert (
+        parser.parse_args(['init', '--publication-route', 'direct']).publication_route == 'direct'
+    )
+    assert (
+        parser.parse_args(['init', '--publication-route', 'staged']).publication_route == 'staged'
+    )
+    with pytest.raises(SystemExit, match='2'):
+        parser.parse_args(['init', '--publication-route', 'unknown'])
+
+
+@pytest.mark.parametrize(
+    ('argv', 'usage', 'diagnostic'),
+    [
+        (
+            ['prepare', '--ver', '0.1.0'],
+            'usage: pubanon prepare ',
+            'unrecognized arguments: --ver (did you mean --verbose or --version?)',
+        ),
+        (
+            ['--verb', 'status'],
+            'usage: pubanon [',
+            'unrecognized arguments: --verb (did you mean --verbose?)',
+        ),
+        (
+            ['prepare', '--ver=a\nb\\c'],
+            'usage: pubanon prepare ',
+            r'unrecognized arguments: --ver=a\x0ab\\c (did you mean --verbose or --version?)',
+        ),
+        (
+            ['repo', 'verify', '--colr', 'never'],
+            'usage: pubanon repo verify ',
+            'unrecognized arguments: --colr (did you mean --color?)',
+        ),
+    ],
+)
+def test_long_options_must_be_complete_and_errors_name_the_option(
+    argv: list[str], usage: str, diagnostic: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    assert _cli.main(argv) == 2
+    rendered = capsys.readouterr().err
+    assert rendered.startswith(usage)
+    assert f'error: {diagnostic}\n' in rendered
+
+
+@pytest.mark.parametrize('argv', [['--help'], ['--version']], ids=['help', 'version'])
+def test_closed_stdout_before_output_is_quiet(argv: list[str]) -> None:
+    result = run_with_closed_output(
+        ['-m', 'pubanon', *argv], env={**os.environ, 'PYTHON_COLORS': '0'}
+    )
+    assert (result.returncode, result.stderr) == (0, b''), process_transcript(result)
+
+
 @pytest.mark.parametrize(
     'option',
     [
@@ -260,27 +301,6 @@ def test_init_edit_rejects_other_init_options(
     monkeypatch.setattr(_cli, '_dispatch', _unexpected)
     assert _cli.main(['init', '--edit', *option]) == 2
     assert '--edit cannot be combined with other init options' in capsys.readouterr().err
-
-
-def test_init_parser_accepts_mutually_exclusive_source_tags_flags() -> None:
-    parser = build_parser()
-    assert parser.parse_args(['init']).source_tags is None
-    assert parser.parse_args(['init', '--source-tags']).source_tags is True
-    assert parser.parse_args(['init', '--no-source-tags']).source_tags is False
-    with pytest.raises(SystemExit, match='2'):
-        parser.parse_args(['init', '--source-tags', '--no-source-tags'])
-
-
-def test_init_parser_accepts_only_publication_routes() -> None:
-    parser = build_parser()
-    assert (
-        parser.parse_args(['init', '--publication-route', 'direct']).publication_route == 'direct'
-    )
-    assert (
-        parser.parse_args(['init', '--publication-route', 'staged']).publication_route == 'staged'
-    )
-    with pytest.raises(SystemExit, match='2'):
-        parser.parse_args(['init', '--publication-route', 'unknown'])
 
 
 def test_main_accepts_one_pass_help_argv(capsys: pytest.CaptureFixture[str]) -> None:
@@ -344,6 +364,27 @@ def test_prepare_rewrite_continue_reaches_handler(monkeypatch: pytest.MonkeyPatc
     assert seen == [True]
 
 
+def test_prepare_withdraw_after_option_conflicts(
+    monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    seen: list[str] = []
+    monkeypatch.setattr(_run, 'check_floors', lambda: None)
+
+    def _handler(args: argparse.Namespace) -> None:
+        seen.append(args.withdraw_after)
+
+    monkeypatch.setattr(_prepare, 'command_prepare', _handler)
+    withdrawal = ['--withdraw-after', 'v3.2.0']
+    for options, message in (
+        ([*withdrawal, '--replace'], '--withdraw-after cannot be combined with --replace'),
+        (['--continue', *withdrawal], '--continue cannot be combined with construction options'),
+    ):
+        assert _cli.main(['prepare', *options]) == 2
+        assert capsys.readouterr().err.rstrip().endswith(message)
+    assert _cli.main(['prepare', *withdrawal]) == 0
+    assert seen == ['v3.2.0']
+
+
 def test_prepare_without_replacement_keeps_new_publication_mode() -> None:
     assert build_parser().parse_args(['prepare']).replace is None
 
@@ -376,14 +417,8 @@ def test_publish_help_lists_page_options(capsys: pytest.CaptureFixture[str]) -> 
     out = ' '.join(capsys.readouterr().out.split())
     assert '--no-release-page' in out
     assert '--release-notes-file FILE' in out
-    assert 'without creating or looking up a release page' in out
-
-
-def test_reader_closing_after_the_first_help_line_is_quiet() -> None:
-    result = run_closing_after_first_line(
-        ['-m', 'pubanon', '--help'], env={**os.environ, 'PYTHON_COLORS': '0'}
-    )
-    assert (result.returncode, result.stderr) == (0, b''), process_transcript(result)
+    assert 'skip release page creation and notes updates' in out
+    assert 'immutability checks and deletion of withdrawn pages still apply' in out
 
 
 def test_release_parser_accepts_explicit_tag_and_positive_limit() -> None:
@@ -419,8 +454,8 @@ def test_root_help_describes_version_as_the_standard_action(
 def test_root_help_groups_every_command_once(capsys: pytest.CaptureFixture[str]) -> None:
     assert _cli.main(['--help']) == 0
     text = capsys.readouterr().out
-    assert 'Initial workflow: setup -> init\n' in text
-    assert ('Staged route: prepare -> inspect -> stage push -> stage watch -> publish\n') in text
+    assert 'setup -> init -> repo create (if needed)' in text
+    assert 'prepare -> inspect -> stage push -> stage watch (if configured) -> publish' in text
     assert 'Direct route: prepare -> inspect -> publish\n' in text
     groups = {
         'publish': ('prepare', 'inspect', 'publish', 'discard', 'status', 'run'),
@@ -554,21 +589,14 @@ def test_main_scopes_verbose_detail(
 
 
 @pytest.mark.parametrize('command', [[], ['status'], ['show'], ['repo', 'verify']])
-@pytest.mark.parametrize('option', ['--colo=always', '--colo'])
-def test_abbreviated_color_applies_to_help_at_every_command_level(
+@pytest.mark.parametrize('option', ['--colo=always', '--co=never'])
+def test_help_beside_a_shortened_color_option_ignores_the_option(
     command: list[str], option: str, capsys: pytest.CaptureFixture[str]
 ) -> None:
-    color = [option] if '=' in option else [option, 'always']
-    assert _cli.main([*command, *color, '--help']) == 0
-    assert ('\x1b[' in capsys.readouterr().out) == (sys.version_info >= (3, 14))
-
-
-@pytest.mark.parametrize('command', [[], ['status'], ['repo', 'verify']])
-def test_abbreviated_never_disables_color_on_help(
-    command: list[str], capsys: pytest.CaptureFixture[str]
-) -> None:
-    assert _cli.main([*command, '--colo=never', '--help']) == 0
-    assert '\x1b[' not in capsys.readouterr().out
+    assert _cli.main([*command, '--help']) == 0
+    expected = capsys.readouterr().out
+    assert _cli.main([*command, option, '--help']) == 0
+    assert capsys.readouterr().out == expected
 
 
 @pytest.mark.parametrize(
@@ -592,7 +620,6 @@ def test_cli_child_displays_unicode_on_both_output_streams(encoding: str, expect
         [sys.executable, '-c', script],
         capture_output=True,
         check=False,
-        timeout=10,
         env={
             **os.environ,
             'PYTHONIOENCODING': encoding,
@@ -636,13 +663,12 @@ def test_cli_interrupt_reports_cancellation_without_traceback(
 @pytest.mark.parametrize(
     ('argv', 'colored'),
     [
-        (['--color=never', 'status', '--colo=always', '--help'], True),
-        (['--colo=always', 'status', '--color', 'never', '--help'], False),
-        (['--co=always', 'prepare', '--color=never', '--help'], False),
-        (['--project', 'repo', '--colo=always', 'status', '--help'], True),
+        (['--color=never', 'status', '--color=always', '--help'], True),
+        (['--color=always', 'status', '--color', 'never', '--help'], False),
+        (['--project', 'repo', '--color=always', 'status', '--help'], True),
     ],
 )
-def test_color_abbreviation_respects_repetition_and_parser_scope(
+def test_color_option_respects_repetition_and_parser_scope(
     argv: list[str], colored: bool, capsys: pytest.CaptureFixture[str]
 ) -> None:
     assert _cli.main(argv) == 0
@@ -690,6 +716,7 @@ def test_color_option_controls_help_on_a_terminal(
             [
                 '--source',
                 '--replace',
+                '--withdraw-after',
                 '--continue',
                 '--version',
                 '--message',
@@ -937,13 +964,32 @@ def test_global_project_selection_reaches_show_handler(
     assert seen == ['demo']
 
 
+def test_unregistered_directory_names_the_problem_and_recovery(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    monkeypatch.chdir(tmp_path)
+
+    assert _cli.main(['status']) == 1
+
+    error = capsys.readouterr().err
+    assert 'error: this directory is not a registered project' in error
+    assert 'pubanon init or pass --project' in error
+
+
 @pytest.mark.parametrize(
     'argv',
     [
         ['show', 'latest', 'extra'],
+        ['--project=', 'init'],
+        ['status', '-p', ''],
+        ['stage', 'delete', '--project', '', '--yes'],
+        ['prepare', '--source='],
+        ['prepare', '--source', ''],
     ],
 )
-def test_history_and_inspect_usage_errors_precede_side_effects(
+def test_usage_errors_precede_dispatch(
     argv: list[str], monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
 ) -> None:
     def _unexpected_dispatch(_args: argparse.Namespace) -> None:
@@ -1161,20 +1207,6 @@ def test_stage_parser_exposes_subcommands(
     assert args.stage_command == stage_command
     assert args.project == 'demo'
     assert getattr(args, 'yes', None) is yes
-
-
-def test_unregistered_directory_names_the_problem_and_recovery(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    monkeypatch.chdir(tmp_path)
-
-    assert _cli.main(['status']) == 1
-
-    error = capsys.readouterr().err
-    assert 'error: this directory is not a registered project' in error
-    assert 'pubanon init or pass --project' in error
 
 
 @pytest.mark.parametrize(

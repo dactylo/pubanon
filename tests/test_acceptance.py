@@ -4,8 +4,10 @@ import os
 import re
 import shlex
 import subprocess
+import tomllib
 from collections.abc import Callable, Iterable, Sequence
 from dataclasses import dataclass, replace
+from itertools import count
 from pathlib import Path
 from typing import cast
 
@@ -20,10 +22,11 @@ from pubanon._cli import _prepare, _workflow
 from pubanon._config import PackageObservation, Settings
 from pubanon._remote import _host, _package, _stage, _watch
 from pubanon._run import GitResult
-from pubanon._snapshots import _candidate, _records, _source, _store
+from pubanon._snapshots import _candidate, _records, _source, _store, _withdrawal, _withdrawals
 from pubanon._terminal import display_path
-from tests._cli import FakeGhCall, read_gh_calls
-from tests._git import git_env
+from tests._cli import FakeGhCall, capture_host_budgets, read_gh_calls
+from tests._git import git_env, git_text
+from tests._release_pages import ReleasePages
 
 _ACCOUNT_CALL: dict[str, object] = {
     'args': ['api', 'user', '--jq', '.login'],
@@ -150,6 +153,24 @@ def _assert_release_reveal_events(
     assert labels == ['required-check', 'release-check', 'fetch-200', 'visibility-patch']
 
 
+def _assert_withdrawal_history(
+    capsys: pytest.CaptureFixture[str], entry: _withdrawals.WithdrawalEntry
+) -> None:
+    reopened = _config.derive_paths(os.environ)
+    publication = tomllib.loads(
+        _records.publication_path(reopened, 'demo', entry.withdrawing).read_text(encoding='utf-8')
+    )
+    assert {'replaces', 'replace_scope'}.isdisjoint(publication)
+    assert _withdrawals.load_withdrawals(reopened, 'demo') == (entry,)
+    assert _records.load_candidate(reopened, 'demo') is None
+    capsys.readouterr()
+    assert _cli.main(['list']) == 0
+    rows = [row.split() for row in capsys.readouterr().out.splitlines()]
+    assert {row[0] for row in rows if len(row) >= 3 and row[2] == 'withdrawn'} == {
+        withdrawn.commit[:12] for withdrawn in entry.withdrawn
+    }
+
+
 def _check_response(
     owner: str,
     repo: str,
@@ -222,6 +243,32 @@ def _commit_headers(repo: Path, oid: str) -> tuple[str, str, list[str], bool]:
     return author, committer, parents, signed
 
 
+def _assert_withdrawal_refs(
+    host: Path,
+    kept_refs: dict[str, str],
+    kept_commit: str,
+    new_commit: str,
+    kept_commits: set[str],
+) -> None:
+    assert _commit_headers(host, new_commit)[2] == [kept_commit]
+    refs = git_text(host, 'for-each-ref', '--format=%(refname) %(objectname)')
+    assert dict(line.split(' ', maxsplit=1) for line in refs.splitlines()) == {
+        'refs/heads/main': new_commit,
+        'refs/tags/v3.5.0': new_commit,
+        **kept_refs,
+    }
+    mirror = host.with_name('mirror.git')
+    git_text(host.parent, 'clone', '--mirror', host.as_uri(), str(mirror))
+    assert set(git_text(mirror, 'rev-list', '--all').splitlines()) == kept_commits | {new_commit}
+
+
+def _commit_release_version(source: Path, version: str) -> None:
+    (source / 'pyproject.toml').write_text(
+        f'[project]\nname = "demo"\nversion = "{version}"\n', encoding='utf-8', newline='\n'
+    )
+    _commit(source, f'Release {version}\n')
+
+
 def _disclosure_responses(
     owner: str,
     repo: str,
@@ -270,7 +317,7 @@ def _disclosure_responses(
     ]
 
 
-def _git_refs(repo: Path) -> dict[str, str]:
+def _git_refs(repo: Path, *, all_refs: bool = False) -> dict[str, str]:
     output = subprocess.run(
         [
             'git',
@@ -278,8 +325,7 @@ def _git_refs(repo: Path) -> dict[str, str]:
             repo,
             'for-each-ref',
             '--format=%(refname) %(objectname)',
-            'refs/heads/*',
-            'refs/tags/*',
+            *([] if all_refs else ['refs/heads/*', 'refs/tags/*']),
         ],
         check=True,
         capture_output=True,
@@ -287,6 +333,57 @@ def _git_refs(repo: Path) -> dict[str, str]:
         env=git_env(),
     ).stdout
     return dict(line.split(' ', maxsplit=1) for line in output.splitlines())
+
+
+def _configure_withdrawal_host(
+    fake_gh: Path, monkeypatch: pytest.MonkeyPatch, host: Path
+) -> ReleasePages:
+    repository = 'repos/release-owner/public-repo'
+    for endpoint in (
+        'rulesets?includes_parents=true&per_page=100&page=1',
+        'rules/branches/main?per_page=100&page=1',
+    ):
+        _append_response(fake_gh, {'args': ['api', f'{repository}/{endpoint}'], 'stdout': '[]'})
+    _append_response(
+        fake_gh,
+        {
+            'args': ['api', f'{repository}/branches/main/protection'],
+            'stdout': '{"message":"Branch not protected"}',
+            'stderr': 'gh: Branch not protected (HTTP 404)',
+            'returncode': 1,
+        },
+    )
+    for response in _disclosure_responses('release-owner', 'public-repo'):
+        _append_response(fake_gh, response)
+    pages = ReleasePages(monkeypatch)
+    identifiers = count(1)
+
+    def _create(dest: _host.Destination, tag: str, *, title: str, notes: bytes, mode: str) -> None:
+        assert f'repos/{dest.owner}/{dest.repo}' == repository
+        assert f'refs/tags/{tag}' in _git_refs(host)
+        assert all(page.tag != tag for page in pages.pages.values())
+        identifier = next(identifiers)
+        pages.pages[identifier] = _host.GitHubRelease(
+            tag,
+            title,
+            notes.decode(),
+            f'https://example.invalid/releases/{identifier}',
+            draft=mode == 'draft',
+            prerelease=False,
+            identifier=identifier,
+            immutable=mode != 'draft',
+        )
+
+    def _read(
+        dest: _host.Destination, tag: str, *, deadline: float | None = None
+    ) -> _host.GitHubRelease | None:
+        return next(
+            (page for page in pages.listing(dest, deadline=deadline) if page.tag == tag), None
+        )
+
+    monkeypatch.setattr(_host, 'create_release', _create)
+    monkeypatch.setattr(_host, 'read_release', _read)
+    return pages
 
 
 def _git_source_state(repo: Path) -> tuple[dict[str, str], str]:
@@ -415,6 +512,21 @@ def _record_release_host_events(walk: _ReleaseWalk) -> None:
     for call in calls[walk.host_call_cursor :]:
         walk.events.append(('host', json.dumps(call)))
     walk.host_call_cursor = len(calls)
+
+
+def _refuse_first_withdrawal_push(host: Path) -> None:
+    hook = host / 'hooks' / 'update'
+    hook.parent.mkdir(exist_ok=True)
+    hook.write_text(
+        '#!/bin/sh\n'
+        'if [ "$1" = refs/tags/v3.3.0 ] && [ ! -f hooks/refused-withdrawal ]; then\n'
+        '    touch hooks/refused-withdrawal || exit 1\n'
+        '    exit 1\n'
+        'fi\n',
+        encoding='utf-8',
+        newline='\n',
+    )
+    hook.chmod(0o755)
 
 
 def _release_published_snapshot(
@@ -579,7 +691,9 @@ def _assert_negative_gates(
     assert_answers()
     credential_walk = capsys.readouterr()
     assert 'Credential-like file: .env' in credential_walk.out
-    assert 'Canceled. Nothing was saved.' in credential_walk.err
+    assert 'Canceled.' in credential_walk.err
+    assert 'selection' in credential_walk.err
+    assert 'project configuration' in credential_walk.err
     assert _records.load_candidate(paths, 'demo') is None
 
 
@@ -1126,8 +1240,6 @@ def _initialize_guided_first_run(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
     answers: Callable[[Sequence[str | tuple[str, str]]], None],
-    *,
-    login_needed: bool,
 ) -> tuple[_LifecycleFixture, list[str], dict[str, str], str]:
     tmp_path = Path(os.environ['PUBANON_FAKE_GH_RESPONSES']).parent
     account = 'release-account'
@@ -1154,29 +1266,23 @@ def _initialize_guided_first_run(
 
     paths = _config.derive_paths(os.environ)
     responses: list[dict[str, object]] = [
-        *(
-            [
-                {
-                    'args': ['api', 'user', '--jq', '.login'],
-                    'returncode': 1,
-                    'stderr': 'ghp_PRIVATE_CREDENTIAL',
-                    'once': True,
-                },
-                {
-                    'args': [
-                        'auth',
-                        'login',
-                        '--hostname',
-                        'github.com',
-                        '--git-protocol',
-                        'https',
-                        '--web',
-                    ]
-                },
+        {
+            'args': ['api', 'user', '--jq', '.login'],
+            'returncode': 1,
+            'stderr': 'ghp_PRIVATE_CREDENTIAL',
+            'once': True,
+        },
+        {
+            'args': [
+                'auth',
+                'login',
+                '--hostname',
+                'github.com',
+                '--git-protocol',
+                'https',
+                '--web',
             ]
-            if login_needed
-            else []
-        ),
+        },
         _account_response(account),
     ]
     _write_responses(fake_gh, responses)
@@ -1188,7 +1294,7 @@ def _initialize_guided_first_run(
             ('Sensitive term: ', 'private-canary'),
             ('Sensitive term: ', ''),
             ('Default publication route (staged/direct) [staged]: ', 'direct'),
-            *([('Authentication: [r]etry / [l]ogin / [c]ancel: ', 'l')] if login_needed else []),
+            ('Authentication: [r]etry / [l]ogin / [c]ancel: ', 'l'),
             ('Use this GitHub account? [Y/n] ', ''),
             ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 'e'),
             'i',
@@ -1207,24 +1313,20 @@ def _initialize_guided_first_run(
     assert not (paths.config_dir / 'projects').exists()
     setup_calls = _host_call_args()
     account_call = ['api', 'user', '--jq', '.login']
-    assert setup_calls == (
+    assert setup_calls == [
+        account_call,
         [
-            account_call,
-            [
-                'auth',
-                'login',
-                '--hostname',
-                'github.com',
-                '--git-protocol',
-                'https',
-                '--web',
-            ],
-            account_call,
-            account_call,
-        ]
-        if login_needed
-        else [account_call, account_call]
-    )
+            'auth',
+            'login',
+            '--hostname',
+            'github.com',
+            '--git-protocol',
+            'https',
+            '--web',
+        ],
+        account_call,
+        account_call,
+    ]
     assert not any(args[:1] == ['api'] and args[1].startswith('repos/') for args in setup_calls)
 
     assert _cli.main(['doctor']) == 0
@@ -1730,7 +1832,10 @@ def _run_release_package_watch(
             ),
         ],
     )
-    assert _cli.main(['package', 'watch', '--timeout', '30']) == 0
+    with monkeypatch.context() as host_patch:
+        budgets = capture_host_budgets(host_patch)
+        assert _cli.main(['package', 'watch', '--timeout', '30']) == 0
+    assert budgets == [30.0] * 4
     _record_release_host_events(walk)
     package_watch = re.sub(r': +', ': ', capsys.readouterr().out)
     assert 'Package release v0.3.0 is published.' in package_watch
@@ -2125,7 +2230,6 @@ def test_guided_first_publication_works_from_empty_roots(
         monkeypatch,
         capsys,
         answers,
-        login_needed=True,
     )
     config = _config.load_global(fixture.paths)
     assert config.anon_name == 'Publication Alias'
@@ -2261,7 +2365,7 @@ def test_publication_history_survives_rebase_and_cleanup(
 ) -> None:
     paths, source, host = _initialize(tmp_path, fake_gh, make_repo, monkeypatch)
     project = _config.load_project(paths, 'demo')
-    _config.save_project(paths, replace(project, allow=('README.md',)))
+    _config.save_project(paths, replace(project, allow=('README.md',), source_tags=False))
     original = _make_private_source_revision(source)
 
     assert_answers = _script_answers(
@@ -2294,12 +2398,16 @@ def test_publication_history_survives_rebase_and_cleanup(
     assert _records.load_candidate(paths, 'demo') is None
     assert len(push_calls) == 1
     host_calls = _host_calls()
-    host_refs = _git_refs(host)
+    host_refs = _git_refs(host, all_refs=True)
     assert host_refs == {
         'refs/heads/main': published,
         'refs/tags/v1.0.0': published,
     }
 
+    assert (
+        git_text(source, 'show-ref', '--verify', '--hash', record.source_bookmark.refname)
+        == original
+    )
     rewritten = _rewrite_and_prune_source(source, original)
 
     _verify_publication_history(capsys, (paths, source), published, original, rewritten)
@@ -2307,7 +2415,7 @@ def test_publication_history_survives_rebase_and_cleanup(
 
     assert _cli.main(['delete', 'v1.0.0', '--yes']) == 0
     assert _records.load_publication(paths, 'demo', published) is None
-    assert _git_refs(host) == host_refs
+    assert _git_refs(host, all_refs=True) == host_refs
     assert _host_calls() == host_calls
     assert len(push_calls) == 1
     assert _cli.main(['show', 'v1.0.0', '--verbose']) == 1
@@ -2316,7 +2424,6 @@ def test_publication_history_survives_rebase_and_cleanup(
     _verify_host_excludes_source(
         host, source, original, record.source_bookmark.refname, private_record
     )
-    assert not any('refs/pubanon/' in ref for ref in host_refs)
     assert not any('refs/pubanon/' in arg for call in push_calls for arg in call)
 
 
@@ -2532,3 +2639,102 @@ def test_stepwise_publish_path_and_gates_work_offline(
     assert 'Published: v1.1.0 to release-owner/public-repo (private)' in status
 
     _assert_negative_gates(paths, source, monkeypatch, capsys)
+
+
+@pytest.fixture
+def withdrawal_repository(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> tuple[_config.Paths, Path, Path, ReleasePages]:
+    paths, source, host = _initialize(tmp_path, fake_gh, make_repo, monkeypatch)
+    project = _config.load_project(paths, 'demo')
+    _config.save_project(
+        paths,
+        replace(project, source_tags=True, release_page=_config.ReleasePageSettings(enabled=True)),
+    )
+    pages = _configure_withdrawal_host(fake_gh, monkeypatch, host)
+    return paths, source, host, pages
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('refuse_first_push', [False, True], ids=['direct', 'refused-push'])
+def test_withdraw_releases_and_publish_on_the_kept_release(
+    withdrawal_repository: tuple[_config.Paths, Path, Path, ReleasePages],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    refuse_first_push: bool,
+) -> None:
+    paths, source, host, pages = withdrawal_repository
+    kept_tags = ('v3.1.0', 'v3.2.0')
+    withdrawn_tags = ('v3.3.0', 'v3.4.0')
+    original_commits: dict[str, str] = {}
+    for tag in (*kept_tags, *withdrawn_tags):
+        _commit_release_version(source, tag[1:])
+        assert _cli.main(['prepare', '--yes']) == 0
+        assert _cli.main(['inspect']) == 0
+        assert _cli.main(['publish', '--yes']) == 0
+        original_commits[tag] = git_text(host, 'rev-parse', 'refs/heads/main')
+
+    original_refs = _git_refs(host)
+    kept_refs = {f'refs/tags/{tag}': original_refs[f'refs/tags/{tag}'] for tag in kept_tags}
+    page_ids = {page.tag: page.identifier for page in pages.pages.values()}
+    assert page_ids.keys() == original_commits.keys()
+    kept_pages = {page_ids[tag]: pages.pages[page_ids[tag]] for tag in kept_tags}
+    withdrawn_ids = [page_ids[tag] for tag in withdrawn_tags]
+    source_tags = tuple(f'refs/tags/pubanon/{tag}' for tag in withdrawn_tags)
+    expected_source_tags = {ref: git_text(source, 'rev-parse', ref) for ref in source_tags}
+
+    _commit_release_version(source, '3.5.0')
+    assert_selection = _script_answers(
+        monkeypatch, [('Use this selection? [c]ontinue / [r]eview / [q]uit: ', 'c')]
+    )
+    assert _cli.main(['prepare', '--withdraw-after', 'v3.2.0']) == 0
+    assert_selection()
+    assert _cli.main(['inspect']) == 0
+    try_publish = [('Withdraw v3.3.0 and v3.4.0 and publish v3.5.0? [y/N] ', 'y')]
+    if refuse_first_push:
+        _refuse_first_withdrawal_push(host)
+        capsys.readouterr()
+        assert_answers = _script_answers(monkeypatch, try_publish)
+        assert _cli.main(['publish']) == 1
+        assert_answers()
+        assert 'hook declined' in capsys.readouterr().err
+        assert _git_refs(host) == original_refs
+        assert pages.deletes == withdrawn_ids
+        assert pages.pages == kept_pages
+
+    assert_answers = _script_answers(monkeypatch, try_publish)
+    assert _cli.main(['publish']) == 0
+    assert_answers()
+
+    new_commit = git_text(host, 'rev-parse', 'refs/heads/main')
+    kept_commit = original_commits['v3.2.0']
+    _assert_withdrawal_refs(
+        host, kept_refs, kept_commit, new_commit, {original_commits[tag] for tag in kept_tags}
+    )
+    new_pages = [page for page in pages.pages.values() if page.tag == 'v3.5.0']
+    assert len(new_pages) == 1
+    assert new_pages[0].identifier not in page_ids.values()
+    assert pages.pages == {**kept_pages, new_pages[0].identifier: new_pages[0]}
+    assert pages.deletes == withdrawn_ids
+
+    project = _config.load_project(paths, 'demo')
+    _assert_withdrawal_history(
+        capsys,
+        _withdrawals.WithdrawalEntry(
+            project.owner,
+            project.repo,
+            new_commit,
+            kept_commit,
+            tuple(
+                _withdrawal.WithdrawnPublication(original_commits[tag], (tag,))
+                for tag in withdrawn_tags
+            ),
+        ),
+    )
+    assert {ref: git_text(source, 'rev-parse', ref) for ref in source_tags} == expected_source_tags
+    assert _cli.main(['repo', 'verify']) == 0
+    assert _cli.main(['audit', '--remote']) == 0

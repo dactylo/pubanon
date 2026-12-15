@@ -8,6 +8,7 @@ from pubanon import (
     _cli,
     _config,
 )
+from pubanon._remote import _watch
 from tests._cli import prepare, record_published_main
 
 
@@ -32,7 +33,8 @@ def test_watch_gates_current_coordinates_before_host_access(
     )
     capsys.readouterr()
 
-    assert _cli.main(['repo', 'watch', '--project', project.name, '--timeout', '1']) == 1
+    monkeypatch.setattr(_watch, '_monotonic', lambda: 0.0)
+    assert _cli.main(['repo', 'watch', '--project', project.name]) == 1
 
     rendered = capsys.readouterr().err
     assert 'repository name did not pass content checks' in rendered

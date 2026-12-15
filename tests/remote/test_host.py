@@ -7,7 +7,6 @@ from collections.abc import Callable, Iterable, Sequence
 from dataclasses import fields, replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
-from typing import cast
 
 import pytest
 
@@ -17,7 +16,7 @@ from pubanon._remote import _host
 from pubanon._remote._host import _remote_refs
 from pubanon._run import GitResult
 from pubanon._terminal import diagnostic, verbose_context
-from tests._cli import FakeGhCall, read_gh_calls
+from tests._cli import FakeGhCall, capture_host_budgets, read_gh_calls
 from tests._git import git_env
 from tests._setup import make_global_config, make_paths, make_project_config
 
@@ -61,6 +60,14 @@ class _UnauthorizedHandler(BaseHTTPRequestHandler):
         self.send_response(401, 'transport-stderr-canary')
         self.send_header('WWW-Authenticate', 'Basic realm="pubanon-test"')
         self.end_headers()
+
+
+def _api_failure(status: int, message: str) -> dict[str, object]:
+    return {
+        'returncode': 1,
+        'stdout': json.dumps({'status': str(status), 'message': message}),
+        'stderr': f'gh: HTTP {status}',
+    }
 
 
 def _configs(tmp_path: Path) -> tuple[GlobalConfig, ProjectConfig]:
@@ -231,7 +238,7 @@ def _actions_run_entry(identifier: int = 1, **changes: object) -> dict[str, obje
         'created_at': '2026-09-22T10:00:00Z',
         'display_title': 'Release 0.1.0',
         'head_commit': {
-            'message': 'Release 0.1.0',
+            'message': 'Prepare the package for upload',
             'author': {'name': 'Author Name', 'email': 'author@example.invalid'},
             'committer': {'name': 'Committer Name', 'email': 'committer@example.invalid'},
         },
@@ -430,7 +437,7 @@ def test_actions_runs_reads_every_run_with_checked_details(fake_gh: Path) -> Non
         b'push',
         b'main',
         b'.github/workflows/ci.yml',
-        b'Release 0.1.0',
+        b'Prepare the package for upload',
         b'Author Name',
         b'author@example.invalid',
         b'Committer Name',
@@ -853,6 +860,26 @@ def test_create_repository_variable_posts_name_and_value(fake_gh: Path, tmp_path
     assert _gh_calls(tmp_path) == [{'args': args, 'stdin': ''}]
 
 
+def test_delete_release_raises_other_failures(fake_gh: Path, tmp_path: Path) -> None:
+    args = ['api', '-X', 'DELETE', 'repos/owner/repo/releases/7']
+    _write_responses(fake_gh, [{'args': args, **_SERVER_ERROR_RESPONSE}])
+
+    with pytest.raises(PubanonError, match='Server Error'):
+        _host.delete_release(replace(_destination(), owner='owner', repo='repo'), 7)
+    assert [call['args'] for call in read_gh_calls(tmp_path / 'fake-gh-calls.jsonl')] == [args]
+
+
+def test_delete_release_reports_deleted_and_already_absent(fake_gh: Path) -> None:
+    args = ['api', '-X', 'DELETE', 'repos/owner/repo/releases/7']
+    _write_responses(
+        fake_gh, [{'args': args, 'once': True}, {'args': args, **_api_failure(404, 'Not Found')}]
+    )
+    dest = replace(_destination(), owner='owner', repo='repo')
+
+    assert _host.delete_release(dest, 7) is True
+    assert _host.delete_release(dest, 7) is False
+
+
 def test_delete_repository_accepts_success(fake_gh: Path, tmp_path: Path) -> None:
     args = ['api', '-X', 'DELETE', 'repos/publication-owner/public-repo']
     _write_responses(fake_gh, [{'args': args}])
@@ -1057,6 +1084,16 @@ def test_disclosure_refuses_short_page_before_total(fake_gh: Path) -> None:
     assert error.value.recovery is not None
 
 
+def test_disclosure_uses_path_only_for_unnamed_runs() -> None:
+    entry = {'id': 1, 'name': None, 'path': '.github/workflows/build.yml'}
+    runs = json.dumps({'total_count': 1, 'workflow_runs': [entry]}).encode()
+    assert _host._disclosure_page(runs, 'workflow_runs') == (1, ((1, entry['path']),))
+
+    artifacts = json.dumps({'total_count': 1, 'artifacts': [entry]}).encode()
+    with pytest.raises(PubanonError, match='invalid disclosure'):
+        _host._disclosure_page(artifacts, 'artifacts')
+
+
 def test_dispatch_workflow_rejects_unlaunchable_cli(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1072,7 +1109,9 @@ def test_dispatch_workflow_rejects_unlaunchable_cli(
 def test_dispatch_workflow_sends_both_inputs_and_version_header(
     fake_gh: Path,
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    budgets = capture_host_budgets(monkeypatch)
     _write_responses(fake_gh, [{'args': _dispatch_args(), 'stdout': '{"workflow_run_id":42}'}])
     assert (
         _host.dispatch_workflow(
@@ -1080,6 +1119,7 @@ def test_dispatch_workflow_sends_both_inputs_and_version_header(
         )
         == 42
     )
+    assert budgets == [60]
     assert _gh_calls(tmp_path) == [{'args': _dispatch_args(), 'stdin': ''}]
 
 
@@ -1179,6 +1219,51 @@ def test_fetch_failure_preserves_existing_managed_refs(
             .strip()
             == old
         )
+
+
+def test_find_release_by_id_distinguishes_absent_from_unreadable(
+    fake_gh: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    args = ['api', 'repos/publication-owner/public-repo/releases/1']
+    pauses: list[float] = []
+    monkeypatch.setattr(_host, '_sleep', pauses.append)
+    _write_responses(
+        fake_gh,
+        [
+            {'args': args, 'stdout': json.dumps(_release('v1.0.0')), 'once': True},
+            {'args': args, **_api_failure(404, 'Not Found'), 'once': True},
+            {'args': args, **_api_failure(403, 'Forbidden'), 'once': True},
+            {'args': args, **_SERVER_ERROR_RESPONSE},
+        ],
+    )
+
+    page = _host.find_release_by_id(_destination(), 1)
+    assert page is not None
+    assert (page.tag, page.identifier) == ('v1.0.0', 1)
+    assert _host.find_release_by_id(_destination(), 1) is None
+    with pytest.raises(PubanonError, match='HTTP 403'):
+        _host.find_release_by_id(_destination(), 1)
+    with pytest.raises(PubanonError, match='Server Error'):
+        _host.find_release_by_id(_destination(), 1)
+    assert pauses == [2, 4]
+
+
+def test_find_release_by_id_uses_remaining_deadline(monkeypatch: pytest.MonkeyPatch) -> None:
+    timeouts: list[float | None] = []
+
+    def _once(
+        _args: Sequence[str], *, timeout: float | None, **_kwargs: object
+    ) -> tuple[int, bytes, bytes]:
+        timeouts.append(timeout)
+        return 1, b'{"status": "404"}', b''
+
+    monkeypatch.setattr(_host, '_monotonic', lambda: 8.0)
+    monkeypatch.setattr(_host, '_gh_once', _once)
+
+    assert _host.find_release_by_id(_destination(), 1, deadline=10.0) is None
+    with pytest.raises(ObservationTimeoutError):
+        _host.find_release_by_id(_destination(), 1, deadline=8.0)
+    assert timeouts == [2.0]
 
 
 @pytest.mark.parametrize(
@@ -1914,6 +1999,8 @@ def test_push_invokes_gh_credential_helper_and_reports_transport_diagnostics(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1')
     config_dir = str(tmp_path / 'distinct-gh-config')
     monkeypatch.setenv('GH_CONFIG_DIR', config_dir)
     monkeypatch.setenv('GH_HOST', 'evil.example')
@@ -2081,6 +2168,8 @@ def test_read_remote_refs_pins_credential_helper_to_github_host(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    monkeypatch.setenv('no_proxy', '127.0.0.1')
+    monkeypatch.setenv('NO_PROXY', '127.0.0.1')
     config_dir = str(tmp_path / 'distinct-gh-config')
     monkeypatch.setenv('GH_CONFIG_DIR', config_dir)
     monkeypatch.setenv('GH_HOST', 'evil.example')
@@ -2144,6 +2233,21 @@ def test_read_remote_refs_refuses_malformed_output(
 
     with pytest.raises(PubanonError, match='invalid remote reference response'):
         _host.read_remote_refs(_destination())
+
+
+def test_read_workflow_run_reports_a_run_github_cannot_find(fake_gh: Path) -> None:
+    _write_responses(
+        fake_gh,
+        [
+            {
+                'args': ['api', 'repos/owner/repo/actions/runs/1'],
+                'returncode': 1,
+                'stdout': json.dumps({'message': 'Not Found', 'status': '404'}),
+                'stderr': 'gh: Not Found (HTTP 404)',
+            }
+        ],
+    )
+    assert _host.read_workflow_run(('owner', 'repo'), 1) is None
 
 
 @pytest.mark.parametrize('immutable', [None, 'false', 0])
@@ -2364,6 +2468,40 @@ def test_repository_facts_shows_every_github_cli_line(fake_gh: Path) -> None:
     )
 
 
+def test_repository_rules_ignores_evaluate_mode_and_accepts_the_pinned_absences(
+    fake_gh: Path,
+) -> None:
+    upgrade = _api_failure(
+        403, 'Upgrade to GitHub Pro or make this repository public to enable this feature.'
+    )
+    _write_responses(
+        fake_gh,
+        [
+            {
+                'args': [
+                    'api',
+                    'repos/owner/repo/rulesets?includes_parents=true&per_page=100&page=1',
+                ],
+                'stdout': json.dumps(
+                    [{'id': 7, 'name': 'Preview', 'target': 'tag', 'enforcement': 'evaluate'}]
+                ),
+            },
+            {
+                'args': ['api', 'repos/owner/repo/rules/branches/main?per_page=100&page=1'],
+                **upgrade,
+            },
+            {
+                'args': ['api', 'repos/owner/repo/branches/main/protection'],
+                **_api_failure(404, 'Branch not protected'),
+            },
+        ],
+    )
+
+    assert _host.repository_rules(
+        replace(_destination(), owner='owner', repo='repo')
+    ) == _host._RepositoryRules(())
+
+
 def test_repository_settings_forwards_timeout(monkeypatch: pytest.MonkeyPatch) -> None:
     def _timed_gh(args: list[str], *, timeout: float | None = None, read: bool = False) -> bytes:
         assert read
@@ -2390,14 +2528,7 @@ def test_repository_variable_passes_its_timeout_to_gh(
             }
         ],
     )
-    original_run = cast('Callable[..., subprocess.CompletedProcess[bytes]]', subprocess.run)
-    timeouts: list[object] = []
-
-    def _capture(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        timeouts.append(kwargs.get('timeout'))
-        return original_run(*args, **kwargs)
-
-    monkeypatch.setattr(_host.subprocess, 'run', _capture)
+    timeouts = capture_host_budgets(monkeypatch)
 
     assert _host.repository_variable(('owner', 'repo'), 'CI_RUN_ON_PUSH', timeout=30.0) == 'false'
     assert timeouts == [30.0]
@@ -4154,12 +4285,7 @@ def test_listings_spend_one_budget_across_pages(
         )
     _write_responses(fake_gh, responses)
     budgets: list[float] = []
-    timeouts: list[object] = []
-    original_run = cast('Callable[..., subprocess.CompletedProcess[bytes]]', subprocess.run)
-
-    def _capture(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        timeouts.append(kwargs.get('timeout'))
-        return original_run(*args, **kwargs)
+    timeouts = capture_host_budgets(monkeypatch)
 
     def _remaining() -> float:
         budgets.append(3.0 - len(budgets))
@@ -4184,7 +4310,6 @@ def test_listings_spend_one_budget_across_pages(
                 == 101
             )
 
-    monkeypatch.setattr(_host.subprocess, 'run', _capture)
     if expire:
         with pytest.raises(ObservationTimeoutError):
             _read()
@@ -4339,7 +4464,9 @@ def test_read_workflow_run_validates_identity(fake_gh: Path, identifier: int) ->
         ],
     )
     if identifier == 1:
-        assert _host.read_workflow_run(('owner', 'repo'), 1).identifier == 1
+        run = _host.read_workflow_run(('owner', 'repo'), 1)
+        assert run is not None
+        assert run.identifier == 1
     else:
         with pytest.raises(PubanonError, match='invalid workflow run response'):
             _host.read_workflow_run(('owner', 'repo'), 1)
@@ -4524,32 +4651,26 @@ def test_workflow_registered_distinguishes_absent_active_and_disabled(
     ],
 )
 def test_dispatch_workflow_classifies_failures(
-    fake_gh: Path,
-    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     failure: str,
 ) -> None:
-    response: dict[str, object] = {'args': _dispatch_args()}
-    if failure.isdigit():
-        response |= {'returncode': 1, 'stderr': f'gh: refused\x1b[31m (HTTP {failure})'}
-    elif failure == 'unknown':
-        response |= {'returncode': 1, 'stderr': 'connection lost'}
-    else:
-        response['stdout'] = {
-            'bool_id': '{"workflow_run_id":true}',
-            'zero_id': '{"workflow_run_id":0}',
-            'duplicate_id': '{"workflow_run_id":1,"workflow_run_id":2}',
-        }.get(failure, 'bad')
-    _write_responses(fake_gh, [response])
-    original_run = cast('Callable[..., subprocess.CompletedProcess[bytes]]', subprocess.run)
-    timeouts: list[object] = []
+    calls: list[tuple[list[str], object, object]] = []
 
-    def _capture(*args: object, **kwargs: object) -> subprocess.CompletedProcess[bytes]:
-        timeouts.append(kwargs.get('timeout'))
-        completed = original_run(*args, **kwargs)
+    def _capture(command: list[str], **kwargs: object) -> subprocess.CompletedProcess[bytes]:
+        calls.append((command, kwargs.get('input'), kwargs.get('timeout')))
         if failure == 'timeout':
             raise subprocess.TimeoutExpired('gh', 60)
-        return completed
+        if failure.isdigit():
+            message = f'gh: refused\x1b[31m (HTTP {failure})'.encode()
+            return subprocess.CompletedProcess(command, 1, b'', message)
+        if failure == 'unknown':
+            return subprocess.CompletedProcess(command, 1, b'', b'connection lost')
+        stdout = {
+            'bool_id': b'{"workflow_run_id":true}',
+            'zero_id': b'{"workflow_run_id":0}',
+            'duplicate_id': b'{"workflow_run_id":1,"workflow_run_id":2}',
+        }.get(failure, b'bad')
+        return subprocess.CompletedProcess(command, 0, stdout, b'')
 
     monkeypatch.setattr(_host.subprocess, 'run', _capture)
     expected = _host.DispatchRejectedError if failure == '422' else _host.DispatchUncertainError
@@ -4557,8 +4678,7 @@ def test_dispatch_workflow_classifies_failures(
         _host.dispatch_workflow(
             ('owner', 'repo'), 'ci.yml', ref='main', inputs={'hosted': True, 'full_tests': False}
         )
-    assert timeouts == [60]
-    assert _gh_calls(tmp_path) == [{'args': _dispatch_args(), 'stdin': ''}]
+    assert calls == [(['gh', *_dispatch_args()], None, 60)]
     assert '\x1b' not in raised.value.render()
     if failure == '422':
         assert r'\x1b[31m' in raised.value.render()
@@ -4879,3 +4999,132 @@ def test_remote_refs_preserves_branch_shapes(output: bytes, expected: _host.Remo
 def test_remote_refs_refuses_malformed_output(output: bytes) -> None:
     with pytest.raises(PubanonError, match='invalid remote reference response'):
         _remote_refs(output)
+
+
+@pytest.mark.parametrize(
+    ('ruleset_pages', 'branch_pages', 'classic', 'expected'),
+    [
+        (
+            [[{'id': 7, 'name': 'Release tags', 'target': 'tag', 'enforcement': 'active'}]],
+            [()],
+            False,
+            ('active tag ruleset Release tags (ID 7)',),
+        ),
+        (
+            [
+                [
+                    {'id': i, 'name': 'Main', 'target': 'branch', 'enforcement': 'active'}
+                    for i in range(1, 101)
+                ],
+                [{'id': 117, 'name': 'Push limits', 'target': 'push', 'enforcement': 'active'}],
+            ],
+            [()],
+            False,
+            ('active push ruleset Push limits (ID 117)',),
+        ),
+        (
+            [()],
+            [
+                [{'type': 'deletion', 'ruleset_id': i} for i in range(1, 101)],
+                [{'type': 'required_signatures', 'ruleset_id': 131}],
+            ],
+            False,
+            (
+                *(f'main rule deletion (ruleset {i})' for i in range(1, 101)),
+                'main rule required_signatures (ruleset 131)',
+            ),
+        ),
+        ([()], [()], True, ('classic branch protection on main',)),
+        (
+            [[{'id': 19, 'name': 'New policy', 'target': 'future', 'enforcement': 'active'}]],
+            [()],
+            False,
+            ('active future ruleset New policy (ID 19)',),
+        ),
+    ],
+    ids=['tag', 'push', 'branch', 'classic', 'unknown-target'],
+)
+def test_repository_rules_finds_tag_push_and_branch_rules(
+    fake_gh: Path,
+    ruleset_pages: Sequence[Sequence[dict[str, object]]],
+    branch_pages: Sequence[Sequence[dict[str, object]]],
+    classic: bool,
+    expected: tuple[str, ...],
+) -> None:
+    responses: list[dict[str, object]] = []
+    for path, pages in (
+        ('rulesets?includes_parents=true&', ruleset_pages),
+        ('rules/branches/main?', branch_pages),
+    ):
+        for number, entries in enumerate(pages, 1):
+            responses.append(
+                {
+                    'args': ['api', f'repos/owner/repo/{path}per_page=100&page={number}'],
+                    'stdout': json.dumps(entries),
+                }
+            )
+    protection = (
+        {'stdout': '{"url":"https://api.github.com/repos/owner/repo/branches/main/protection"}'}
+        if classic
+        else _api_failure(404, 'Branch not protected')
+    )
+    responses.append(
+        {
+            'args': ['api', 'repos/owner/repo/branches/main/protection'],
+            **protection,
+        }
+    )
+    _write_responses(fake_gh, responses)
+
+    findings = _host.repository_rules(replace(_destination(), owner='owner', repo='repo')).findings
+    assert findings == expected
+
+
+@pytest.mark.parametrize(
+    ('endpoint', 'response', 'reason'),
+    [
+        ('rulesets', _api_failure(403, 'Resource not accessible'), 'Resource not accessible'),
+        ('protection', _api_failure(404, 'Not Found'), 'Not Found'),
+        ('protection', {'stdout': ''}, 'protection'),
+        ('protection', {'stdout': 'not JSON'}, 'protection'),
+        ('protection', {'stdout': '[]'}, 'protection'),
+        ('protection', {'stdout': '{}'}, 'protection'),
+        ('protection', {'stdout': '{"url":42}'}, 'protection'),
+        ('rulesets', {'stdout': '{}'}, 'ruleset'),
+        (
+            'rulesets',
+            {'stdout': '[{"id":7,"name":"New policy","enforcement":"active"}]'},
+            'ruleset',
+        ),
+        (
+            'rulesets',
+            {'stdout': '[{"id":7,"name":"New policy","enforcement":"active","target":42}]'},
+            'ruleset',
+        ),
+        ('branch', {'stdout': '[{"type":"creation"}]'}, 'rule'),
+        ('branch', {'stdout': json.dumps([{'type': 'deletion', 'ruleset_id': 7}] * 101)}, 'rule'),
+    ],
+)
+def test_repository_rules_stops_on_other_answers(
+    fake_gh: Path, endpoint: str, response: dict[str, object], reason: str
+) -> None:
+    paths = {
+        'rulesets': 'rulesets?includes_parents=true&per_page=100&page=1',
+        'branch': 'rules/branches/main?per_page=100&page=1',
+        'protection': 'branches/main/protection',
+    }
+    _write_responses(
+        fake_gh,
+        [
+            {
+                'args': ['api', f'repos/owner/repo/{path}'],
+                **(response if key == endpoint else {'stdout': '[]'}),
+            }
+            for key, path in paths.items()
+        ],
+    )
+
+    with pytest.raises(PubanonError, match=r'^could not read the repository rules$') as exc:
+        _host.repository_rules(replace(_destination(), owner='owner', repo='repo'))
+    assert exc.value.fact is not None
+    assert reason in exc.value.fact

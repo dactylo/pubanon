@@ -26,6 +26,7 @@ class _Releases:
         self.account = 'anonymous-account'
         self.calls: list[str] = []
         self.fail: dict[str, list[BaseException | None]] = {}
+        self.ignored_write: str | None = None
         self.pages: dict[int, GitHubRelease] = {}
         self.setting = ImmutableReleases(enabled=False, enforced_by_owner=False)
         self.switch_after: str | None = None
@@ -48,11 +49,13 @@ class _Releases:
 
     def convert_release(self, _dest: Destination, release_id: int, title: str) -> None:
         self._step(f'convert {release_id} {title}')
-        self.pages[release_id] = replace(self.pages[release_id], immutable=True)
+        if self.ignored_write != 'convert':
+            self.pages[release_id] = replace(self.pages[release_id], immutable=True)
 
     def enable_immutable_releases(self, _owner: str, _repo: str) -> None:
         self._step('enable')
-        self.setting = ImmutableReleases(enabled=True, enforced_by_owner=False)
+        if self.ignored_write != 'enable':
+            self.setting = ImmutableReleases(enabled=True, enforced_by_owner=False)
 
     def immutable_releases(self, _owner: str, _repo: str) -> ImmutableReleases:
         self._step('read setting')
@@ -333,6 +336,37 @@ def test_offer_refuses_changed_content_after_conversion(
     _immutable.offer(project, _DESTINATION)
 
     assert 'did not read back immutable and unchanged' in capsys.readouterr().out
+
+
+@pytest.mark.parametrize('ignored_write', ['enable', 'convert'])
+def test_offer_reports_mutable_release_when_a_write_has_no_effect(
+    project: ProjectConfig,
+    releases: _Releases,
+    answers: Script,
+    capsys: pytest.CaptureFixture[str],
+    ignored_write: str,
+) -> None:
+    releases.pages = {1: _page(1, 'v0.1.0')}
+    releases.ignored_write = ignored_write
+    answers([('Turn on immutable releases, including the 1 existing release page? [y/n] ', 'y')])
+
+    with color_context('never'):
+        _immutable.offer(project, _DESTINATION)
+
+    _, warning, report = capsys.readouterr().out.partition(
+        'warning: immutable releases did not finish'
+    )
+    assert warning
+    assert 'Still mutable: v0.1.0' in report
+    assert 'enable' in releases.calls
+    if ignored_write == 'enable':
+        assert 'the setting did not read back as on' in report
+        assert 'Immutable releases: off' in report
+        assert not any(call.startswith('convert ') for call in releases.calls)
+    else:
+        assert 'convert 1 v0.1.0' in releases.calls
+        assert 'did not read back immutable and unchanged' in report
+        assert 'Immutable releases: on' in report
 
 
 def test_offer_reports_unknown_outcomes_when_rereading_fails(

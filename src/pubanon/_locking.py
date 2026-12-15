@@ -1,4 +1,4 @@
-"""Hold process-scoped exclusive locks on local state files."""
+"""Coordinate exclusive access through independently opened local file handles."""
 
 import errno
 import os
@@ -14,7 +14,8 @@ def acquire(descriptor: int) -> None:
     """Acquire a nonblocking exclusive lock until release or descriptor close.
 
     Raises:
-        BlockingIOError: Another process holds the lock.
+        BlockingIOError: Another open handle holds the lock, possibly in the
+            same process.
         OSError: The platform cannot acquire the lock for a reason other than
             contention.
     """

@@ -1,7 +1,6 @@
 import json
 import subprocess
-from collections.abc import Callable, Generator
-from contextlib import contextmanager
+from collections.abc import Callable
 from dataclasses import replace
 from pathlib import Path
 
@@ -11,10 +10,12 @@ from pubanon import (
     _cli,
     _config,
 )
-from pubanon._errors import PubanonError
+from pubanon._cli import _context
+from pubanon._cli import _remote as cli_remote
+from pubanon._errors import OperationCanceled, PubanonError
 from pubanon._remote import _host, _publish, _releases, _stage
 from pubanon._snapshots import _candidate, _records, _source
-from tests._cli import gh_calls, prepare, save_workflows
+from tests._cli import PublishedLine, gh_calls, prepare, save_workflows
 from tests._git import git_bytes, git_env
 from tests._setup import configure
 from tests.remote.test_publish import configure_staged_candidate
@@ -102,6 +103,31 @@ def staged_publication_cli(
     return ctx, host
 
 
+def test_ordinary_publish_reports_unreadable_release_notes(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    _, project, _ = prepare(tmp_path, make_repo(), monkeypatch, version='1.2.3')
+    capsys.readouterr()
+    assert (
+        _cli.main(
+            [
+                'publish',
+                '--project',
+                project.name,
+                '--yes',
+                '--release-notes-file',
+                str(tmp_path / 'missing.md'),
+            ]
+        )
+        == 1
+    )
+    assert 'cannot read release notes file' in capsys.readouterr().err
+    assert gh_calls(tmp_path) == []
+
+
 def test_publish_decline_keeps_snapshot_and_does_not_push(
     staged_publication_cli: tuple[_publish.PublishContext, Path],
     fake_gh: Path,
@@ -184,36 +210,6 @@ def test_publish_gates_current_coordinates_before_host_access(
     assert not (tmp_path / 'fake-gh-calls.jsonl').exists()
 
 
-def test_publish_notes_are_read_once_before_lock_and_passed_exactly(
-    tmp_path: Path, make_repo: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = make_repo()
-    paths, _global, project = configure(tmp_path, monkeypatch, source)
-    assert _cli.main(['prepare', '--project', project.name, '--version', '1.2.3', '--yes']) == 0
-    notes_path = tmp_path / 'notes.md'
-    notes_path.write_bytes(b'Exact\r\nnotes\n')
-    monkeypatch.chdir(tmp_path)
-    captured: list[_publish.PublishContext] = []
-    original_lock = _config.project_lock
-
-    @contextmanager
-    def _lock(lock_paths: _config.Paths, name: str) -> Generator[None]:
-        notes_path.write_bytes(b'changed after read')
-        with original_lock(lock_paths, name):
-            yield
-
-    monkeypatch.setattr(_config, 'project_lock', _lock)
-    monkeypatch.setattr(_publish, 'publish', captured.append)
-    assert (
-        _cli.main(['publish', '--project', project.name, '--release-notes-file', 'notes.md']) == 0
-    )
-    assert len(captured) == 1
-    assert captured[0].release_page.notes == b'Exact\r\nnotes\n'
-    assert captured[0].release_page.notes_file == notes_path
-    assert not captured[0].release_page.skip
-    assert _records.load_candidate(paths, project.name) is not None
-
-
 def test_publish_preserves_candidate_when_destination_is_inaccessible(
     tmp_path: Path,
     fake_gh: Path,
@@ -257,19 +253,6 @@ def test_publish_preserves_candidate_when_destination_is_inaccessible(
     assert 'does not exist or this account lacks access' in error
     assert 'pubanon repo create --project=demo' in error
     assert _records.load_candidate(paths, project.name) == record
-
-
-def test_publish_release_page_option_requests_one_page(
-    tmp_path: Path, make_repo: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
-) -> None:
-    source = make_repo()
-    _paths, _global, project = configure(tmp_path, monkeypatch, source)
-    assert _cli.main(['prepare', '--project', project.name, '--version', '1.2.3', '--yes']) == 0
-    captured: list[_publish.PublishContext] = []
-    monkeypatch.setattr(_publish, 'publish', captured.append)
-    assert _cli.main(['publish', '--project', project.name, '--release-page']) == 0
-    assert len(captured) == 1
-    assert captured[0].release_page == _releases.PageRequest(requested=True)
 
 
 def test_publish_resolve_preserves_recorded_authority_across_current_gate_drift(
@@ -374,6 +357,140 @@ def test_publish_resolve_refuses_malformed_recorded_coordinates_before_host_acce
 
     assert 'invalid snapshot record' in capsys.readouterr().err
     assert not (tmp_path / 'fake-gh-calls.jsonl').exists()
+
+
+def test_resolved_withdrawal_page_report_has_no_notes_hint(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = make_repo(files={'README.md': 'public\n'})
+    paths, project, record = prepare(tmp_path, source, monkeypatch, version='3.5.0')
+    _config.save_project(
+        paths, replace(project, release_page=_config.ReleasePageSettings(enabled=True))
+    )
+    ctx = _context.load_context(paths, project.name)
+    record = replace(record, replaces='e' * 40, replace_scope='withdraw')
+    page = _host.GitHubRelease(
+        'v3.5.0',
+        'Release v3.5.0',
+        '',
+        'https://example.invalid/page',
+        draft=False,
+        prerelease=False,
+    )
+
+    def _status(*_args: object) -> _host.GitHubRelease:
+        return page
+
+    monkeypatch.setattr(_releases, 'page_status', _status)
+    capsys.readouterr()
+
+    cli_remote._report_resolved_page(ctx, record)
+
+    out = ' '.join(capsys.readouterr().out.split())
+    assert f'Release page: {page.url}' in out
+    assert '--refresh-notes' not in out
+
+
+def test_unknown_outcome_names_resolve(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = make_repo(files={'README.md': 'public\n'})
+    paths, project, record = prepare(tmp_path, source, monkeypatch, version='1.0.0')
+    _config.save_project(paths, replace(project, publication_route='staged'))
+    _candidate.save_candidate(
+        paths,
+        project.name,
+        replace(record, state=_candidate.STATE_UNKNOWN_OUTCOME),
+    )
+    monkeypatch.chdir(source)
+
+    assert _cli.main(['publish']) == 1
+    assert '--resolve' in capsys.readouterr().err
+
+
+@pytest.mark.parametrize('unknown', [False, True], ids=['retained', 'unknown-outcome'])
+def test_withdrawal_refusal_precedes_unreadable_release_notes(
+    published_line: Callable[..., PublishedLine],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    unknown: bool,
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    if unknown:
+        _records.save_candidate(
+            line.paths,
+            line.project.name,
+            replace(line.candidate(), state=_records.STATE_UNKNOWN_OUTCOME),
+        )
+    capsys.readouterr()
+    assert (
+        _cli.main(
+            [
+                'publish',
+                '--project',
+                line.project.name,
+                '--yes',
+                '--release-notes-file',
+                str(tmp_path / 'missing.md'),
+            ]
+        )
+        == 1
+    )
+    error = capsys.readouterr().err
+    if unknown:
+        assert 'the outcome of the last publication is unknown' in error
+        assert f'Next: pubanon publish --project={line.project.name} --resolve' in error
+    else:
+        assert '--yes cannot approve withdrawing published releases' in error
+    assert gh_calls(tmp_path) == []
+
+
+@pytest.mark.parametrize('notes', [True, False], ids=['notes-file', 'release-page'])
+def test_publish_passes_the_exact_page_request_to_verification(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    *,
+    notes: bool,
+) -> None:
+    paths, project, record = prepare(tmp_path, make_repo(), monkeypatch, version='1.2.3')
+    monkeypatch.chdir(tmp_path)
+    notes_path = tmp_path / 'notes.md'
+    content = b'Exact\r\nnotes\n'
+    notes_path.write_bytes(content)
+    reads: list[Path] = []
+    read = Path.read_bytes
+
+    def _read(path: Path) -> bytes:
+        if path.absolute() == notes_path:
+            reads.append(path)
+        return read(path)
+
+    captured: list[_releases.PageRequest] = []
+
+    def _interrupt_verification(ctx: _publish.PublishContext) -> _host.Destination:
+        captured.append(ctx.release_page)
+        raise OperationCanceled('Canceled during verification.')
+
+    monkeypatch.setattr(Path, 'read_bytes', _read)
+    monkeypatch.setattr(_publish, '_verify_for_publish', _interrupt_verification)
+    options = ['--release-notes-file', 'notes.md'] if notes else ['--release-page']
+    assert _cli.main(['publish', '--project', project.name, *options]) == 130
+    if notes:
+        assert len(reads) == 1
+        assert captured == [_releases.PageRequest(notes=content, notes_file=notes_path)]
+    else:
+        assert reads == []
+        assert captured == [_releases.PageRequest(requested=True)]
+    assert _records.load_candidate(paths, project.name) == record
 
 
 @pytest.mark.slow
@@ -613,6 +730,43 @@ def test_staged_publication_commands_recheck_ci_before_exact_final_push(
     assert len([args for args in gh_calls(fake_gh.parent) if '/check-runs?' in args[1]]) == 3
 
 
+@pytest.mark.parametrize('replacement', [False, True])
+def test_resolved_replacement_page_report_names_the_notes_refresh(
+    replacement: bool,
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = make_repo(files={'README.md': 'public\n'})
+    paths, project, record = prepare(tmp_path, source, monkeypatch, version='1.2.3')
+    _config.save_project(
+        paths, replace(project, release_page=_config.ReleasePageSettings(enabled=True))
+    )
+    ctx = _context.load_context(paths, project.name)
+    record = replace(record, replaces='e' * 40 if replacement else None)
+    page = _host.GitHubRelease(
+        'v1.2.3',
+        'v1.2.3',
+        'Old notes.',
+        'https://example.invalid/page',
+        draft=True,
+        prerelease=False,
+    )
+
+    def _status(*_args: object) -> _host.GitHubRelease:
+        return page
+
+    monkeypatch.setattr(_releases, 'page_status', _status)
+    capsys.readouterr()
+
+    cli_remote._report_resolved_page(ctx, record)
+
+    out = ' '.join(capsys.readouterr().out.split())
+    refresh = 'release edit v1.2.3 --refresh-notes'
+    assert (refresh in out) is replacement
+
+
 @pytest.mark.parametrize('page_state', ['present', 'absent', 'failed', 'disabled'])
 def test_publish_resolve_reports_page_without_writing(
     tmp_path: Path,
@@ -678,23 +832,3 @@ def test_publish_resolve_reports_page_without_writing(
         assert 'warning:' in captured.out
         assert 'could not look up the release page' in captured.out
         assert 'no page exists' not in captured.out
-
-
-def test_unknown_outcome_names_resolve(
-    tmp_path: Path,
-    make_repo: Callable[..., Path],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    source = make_repo(files={'README.md': 'public\n'})
-    paths, project, record = prepare(tmp_path, source, monkeypatch, version='1.0.0')
-    _config.save_project(paths, replace(project, publication_route='staged'))
-    _candidate.save_candidate(
-        paths,
-        project.name,
-        replace(record, state=_candidate.STATE_UNKNOWN_OUTCOME),
-    )
-    monkeypatch.chdir(source)
-
-    assert _cli.main(['publish']) == 1
-    assert '--resolve' in capsys.readouterr().err

@@ -500,7 +500,16 @@ def discover_workflow(snapshot: _source.Snapshot, name: str) -> Discovery:
 
 
 def dispatch_contract_problem(data: bytes) -> str | None:
-    """Describe a missing boolean input in a workflow's dispatch declaration."""
+    """Check whether a workflow declares the required dispatch inputs.
+
+    Args:
+        data: Workflow YAML as UTF-8 bytes.
+
+    Returns:
+        `None` for a workflow mapping with boolean `hosted` and `full_tests`
+        inputs under `workflow_dispatch`. Otherwise a diagnostic describing the
+        decoding, YAML parsing, mapping or input problem.
+    """
     workflow, problem = _load_workflow(data)
     if workflow is None:
         return problem

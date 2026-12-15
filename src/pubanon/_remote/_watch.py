@@ -46,6 +46,10 @@ from pubanon._terminal import (
 DEFAULT_TIMEOUT = 1800
 _POLL_SECONDS = 15
 _PROGRESS_SECONDS = 30
+_PUBLIC_MACHINES_NOTE = (
+    "The public repository's CI runs on different machines from staging and can still fail. "
+    'See "Why did public CI fail after staging passed?" in the guide.'
+)
 _monotonic = time.monotonic
 _sleep = time.sleep
 
@@ -92,9 +96,11 @@ def _report_check_changes(
             detail(field('Check detail', escape(verdict.detail)))
 
 
-def _report_ci(next_action: str) -> None:
+def _report_ci(next_action: str, *, public_after_staging: bool = False) -> None:
     """Report a conclusive successful CI observation."""
     output('Required checks passed.', kind='success')
+    if public_after_staging:
+        output(_PUBLIC_MACHINES_NOTE, kind='note')
     output()
     if next_action == 'pubanon repo reveal':
         output('Revealing the repository makes its history public.')
@@ -248,6 +254,15 @@ def _verified_published_destination(
     except ObservationTimeoutError as exc:
         raise _timeout_error('refs', retry=retry) from exc
     if remote != expected:
+        recovery = (
+            'if local history is correct and GitHub is empty or an exact prefix of it, '
+            'review pubanon repo restore --to remote'
+        )
+        if remote.main is not None:
+            recovery += (
+                '\nif GitHub history is correct and the local copy is damaged, '
+                'review pubanon repo restore --to local'
+            )
         raise PubanonError(
             'host refs do not match local published history',
             expected=escape(_host.remote_refs_text(expected)),
@@ -255,7 +270,7 @@ def _verified_published_destination(
             recovery=(
                 'remove every destination branch except main, then rerun'
                 if remote.branches
-                else 'pubanon repo restore --to local'
+                else recovery
             ),
         )
     return destination
@@ -270,7 +285,7 @@ def _wait_for_checks(
     retry: str = 'rerun the watch',
 ) -> list[CheckVerdict]:
     """Wait for every exact required check within one shared deadline."""
-    previous: tuple[CheckVerdict, ...] | None = None
+    previous = None
     started = _monotonic()
     last_elapsed = started
     while True:
@@ -285,6 +300,7 @@ def _wait_for_checks(
                 )
             except ObservationTimeoutError as exc:
                 raise _timeout_error(name, retry=retry) from exc
+            _remaining(deadline, name, retry=retry)
             if result.state not in {'missing', 'pending', 'success'}:
                 raise PubanonError(
                     'required checks are not acceptable',
@@ -320,7 +336,7 @@ def _wait_for_run(
 ) -> RunEvidence:
     """Follow the latest run until conclusive evidence or the shared deadline."""
     deadline, retry, staged = observation
-    previous: tuple[int | None, str] | None = None
+    previous = None
     shown: set[int] = set()
     started = _monotonic()
     last_elapsed = started
@@ -537,7 +553,7 @@ def watch_ci(  # noqa: PLR0913
         if staged
         else next_after_publication(p, version=version, ci_observed=True)
     )
-    _report_ci(next_action)
+    _report_ci(next_action, public_after_staging=staged and p.visibility == 'public')
 
 
 def watch_package(
@@ -557,19 +573,18 @@ def watch_package(
         paths: Derived pubanon configuration and data paths.
         g: Global publication identity configuration.
         p: Project publication configuration.
-
         version: Optional exact `X.Y.Z` published release. When omitted,
             selects the numerically greatest strict `X.Y.Z` release tag,
             independently of commit recency and the published main branch.
         timeout: One deadline in seconds covering release selection,
-            destination and reference verification, release checks, and every
-            complete package fetch. Process scheduling and cleanup can add
-            overhead.
+            destination and reference verification, release checks, and package
+            fetches. Each fetch has at most 30 seconds or the remaining time,
+            whichever is shorter. Scheduling and cleanup can add overhead.
 
     Raises:
         PubanonError: Package observation is disabled, selection or host facts
-            are unsafe, a release check fails, or observation remains pending
-            through the deadline.
+            are unsafe, a release check fails, an index request fails or
+            returns an invalid response, or the deadline expires.
     """
     package = p.package
     if package is None:
@@ -579,11 +594,10 @@ def watch_package(
         )
     deadline = _monotonic() + timeout
     selected_version, commit = select_package_release(paths, p.name, version)
-    retry = (
-        f'rerun `pubanon package watch --version {escape(selected_version)}`'
-        if version is not None
-        else 'rerun the watch'
-    )
+    command = 'pubanon package watch'
+    if version is not None:
+        command += f' --version {escape(selected_version)}'
+    retry = f'rerun `{command}`' if version is not None else 'rerun the watch'
     selection = (
         'numerically greatest published X.Y.Z tag'
         if version is None
@@ -596,7 +610,7 @@ def watch_package(
     detail(field('Phase', 'reading package release checks'))
     _wait_for_checks(dest, commit, package.release_checks, deadline, retry=retry)
     detail(field('Phase', 'reading the package index'))
-    previous: str | None = None
+    previous = None
     started = _monotonic()
     last_elapsed = started
     while True:
@@ -606,6 +620,7 @@ def watch_package(
                 package.name,
                 selected_version,
                 timeout=_remaining(deadline, 'package release', retry=retry),
+                command=command,
             )
         except ObservationTimeoutError as exc:
             raise _timeout_error('package release', retry=retry) from exc

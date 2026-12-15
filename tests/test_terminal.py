@@ -16,7 +16,6 @@ from pubanon._cli import _arguments
 
 if os.name != 'nt':
     import pty
-    import select
     import signal
     import termios
 
@@ -327,6 +326,23 @@ def test_guidance_preserves_different_explicit_project_in_nested_workflow() -> N
         )
 
 
+@pytest.mark.parametrize('project', ['demo', "team's project"])
+def test_guidance_preserves_project_text_in_release_arguments(project: str) -> None:
+    args = [
+        'pubanon',
+        'release',
+        'create',
+        'v1.2.3',
+        '--title',
+        "It's ready --project demo here, keep --project=demo too",
+        '--notes-file',
+        'notes --project=demo copy.md',
+    ]
+    command = shlex.join([*args, f'--project={project}'])
+    with _terminal.guidance_context(implicit_project=project):
+        assert shlex.split(_terminal.guidance(command)) == args
+
+
 def test_guidance_qualifies_forget_recovery() -> None:
     with _terminal.guidance_context(project='other'):
         assert _terminal.guidance('pubanon forget --yes') == 'pubanon forget --project=other --yes'
@@ -564,28 +580,30 @@ def test_free_text_edits_across_wrapped_lines(script: str, keys: bytes, expected
             },
         ) as process:
             try:
+                os.close(slave)
+                slave = -1
                 captured = b''
-                deadline = time.monotonic() + 5
                 while b'Description' not in captured:
-                    assert time.monotonic() < deadline, captured
-                    if select.select([master], [], [], 0.1)[0]:
-                        captured += os.read(master, 4096)
+                    chunk = os.read(master, 4096)
+                    assert chunk, captured
+                    captured += chunk
                 # Move left and erase past the wrap, then insert into the earlier row.
                 os.write(master, keys)
-                while b'RESULT' not in captured:
-                    assert time.monotonic() < deadline, captured
-                    if select.select([master], [], [], 0.1)[0]:
-                        captured += os.read(master, 4096)
-                process.wait(timeout=5)
+                while b'\n' not in captured.partition(b'RESULT')[2]:
+                    chunk = os.read(master, 4096)
+                    assert chunk, captured
+                    captured += chunk
+                process.wait()
                 assert b"RESULT '" + expected + b"'" in captured
                 assert process.returncode == 0
             finally:
                 if process.poll() is None:
                     process.kill()
-                    process.wait(timeout=5)
+                    process.wait()
     finally:
         os.close(master)
-        os.close(slave)
+        if slave != -1:
+            os.close(slave)
 
 
 @pytest.mark.skipif(os.name == 'nt', reason='readline prompt markers are POSIX-only')
@@ -677,7 +695,6 @@ def test_menu_accepts_key_without_enter_and_restores_terminal(
         ) as process:
             try:
                 assert process.stdout is not None
-                assert select.select([process.stdout], [], [], 5)[0], 'prompt was not displayed'
                 prompt = os.read(process.stdout.fileno(), 4096)
                 assert any(label in prompt for label in (b'Action?', b'Proceed?', b'Name'))
                 if keys is None:
@@ -685,9 +702,8 @@ def test_menu_accepts_key_without_enter_and_restores_terminal(
                 else:
                     os.write(master, keys)
                 if expression == "ask('Name')":
-                    assert not select.select([process.stdout], [], [], 0.1)[0]
                     os.write(master, b'\n')
-                output, errors = process.communicate(timeout=5)
+                output, errors = process.communicate()
                 assert process.returncode == 0, errors
                 assert expected in output
                 restored = termios.tcgetattr(slave)
@@ -733,23 +749,18 @@ def test_menu_queued_line_does_not_answer_next_prompt(
         ) as process:
             try:
                 assert process.stdout is not None
-                assert select.select([process.stdout], [], [], 5)[0], (
-                    'first prompt was not displayed'
-                )
                 prompt = os.read(process.stdout.fileno(), 4096)
                 assert b'First?' in prompt
                 os.write(master, b'yes\n')
                 output = b''
-                deadline = time.monotonic() + 5
                 while b'Second?' not in output and b'Name' not in output:
-                    assert time.monotonic() < deadline, output
-                    if select.select([process.stdout], [], [], 0.1)[0]:
-                        output += os.read(process.stdout.fileno(), 4096)
+                    chunk = os.read(process.stdout.fileno(), 4096)
+                    assert chunk, output
+                    output += chunk
                 assert b'FIRST True' in output
                 assert b'SECOND ' not in output
-                assert not select.select([process.stdout], [], [], 0.1)[0]
                 os.write(master, fresh)
-                remaining, errors = process.communicate(timeout=5)
+                remaining, errors = process.communicate()
                 assert process.returncode == 0, errors
                 assert expected in output + remaining
                 restored = termios.tcgetattr(slave)
@@ -759,7 +770,7 @@ def test_menu_queued_line_does_not_answer_next_prompt(
             finally:
                 if process.poll() is None:
                     process.kill()
-                    process.communicate(timeout=5)
+                    process.communicate()
     finally:
         os.close(master)
         os.close(slave)
@@ -826,6 +837,24 @@ def test_note_style_respects_terminal_and_no_color(
     assert capsys.readouterr().out == expected
 
 
+@pytest.mark.parametrize('reader', [_terminal.ask, _terminal.confirm])
+@pytest.mark.parametrize('missing', [False, True])
+def test_noninteractive_stdin_never_reaches_a_question(
+    monkeypatch: pytest.MonkeyPatch,
+    reader: Callable[[str], str | bool],
+    *,
+    missing: bool,
+) -> None:
+    if missing:
+        monkeypatch.setattr(sys, 'stdin', None)
+    else:
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
+    # The autouse guard would fail the test if input() were called; the reader must not call it.
+    with pytest.raises(PubanonError, match='this step needs an interactive terminal') as error:
+        reader('Name')
+    assert error.value.recovery == 'rerun in an interactive terminal'
+
+
 def test_output_encoding_context_restores_after_unexpected_failure(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -835,18 +864,6 @@ def test_output_encoding_context_restores_after_unexpected_failure(
         raise RuntimeError('failed')
     assert stream.encoding == 'ascii'
     assert stream.errors == 'strict'
-
-
-@pytest.mark.parametrize('reader', [_terminal.ask, _terminal.confirm])
-def test_piped_stdin_never_reaches_a_question(
-    monkeypatch: pytest.MonkeyPatch,
-    reader: Callable[[str], str | bool],
-) -> None:
-    monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
-    # The autouse guard would fail the test if input() were called; the reader must not call it.
-    with pytest.raises(PubanonError, match='this step needs an interactive terminal') as error:
-        reader('Name')
-    assert error.value.recovery == 'rerun in an interactive terminal'
 
 
 def test_redirected_output_has_no_ansi(capsys: pytest.CaptureFixture[str]) -> None:

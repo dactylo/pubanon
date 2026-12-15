@@ -15,7 +15,7 @@ from pubanon._errors import PubanonError
 from pubanon._snapshots import _candidate, _records, _source
 from pubanon._terminal import escape
 from tests._cli import gh_calls
-from tests._git import git_env
+from tests._git import git_env, git_text
 from tests._setup import Script, configure
 
 _CONNECTABLE = """\
@@ -672,7 +672,8 @@ def test_init_edit_cancel_or_unchanged_save_writes_nothing(
     source = make_repo(files={'README.md': 'public\n'})
     paths, _global_config, _project = configure(tmp_path, monkeypatch, source)
     project_file = paths.config_dir / 'projects' / 'demo.toml'
-    before = project_file.read_bytes()
+    before = b'# Keep this comment.\n' + project_file.read_bytes()
+    project_file.write_bytes(before)
     monkeypatch.chdir(source)
     monkeypatch.setattr(sys.stdin, 'isatty', lambda: True)
 
@@ -892,6 +893,9 @@ def test_init_edit_refuses_without_project_or_terminal(
     monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
     assert _cli.main(['init', '--edit']) == 1
     assert 'init --edit requires an interactive terminal' in capsys.readouterr().err
+    monkeypatch.setattr(sys, 'stdin', None)
+    assert _cli.main(['init', '--edit']) == 1
+    assert 'init --edit requires an interactive terminal' in capsys.readouterr().err
 
 
 def test_init_edit_skips_the_workflow_prompt_without_candidates(
@@ -995,6 +999,30 @@ def test_init_edit_warns_about_a_workflow_that_cannot_be_connected(
     output = capsys.readouterr().out
     assert 'gone.yml is not in the selected files.' in output
     assert 'Changing the CI workflow' not in output
+
+
+def test_init_exclusion_counts_an_explicitly_included_credential_file(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = make_repo(files={'keys/id_rsa': 'fixture', 'keys/a': 'a', 'keys/b': 'b'})
+    configure(tmp_path, monkeypatch)
+    monkeypatch.chdir(source)
+    replies = iter(['i', 'r', 'e', 'y', 'q'])
+    prompts: list[str] = []
+
+    def _answer(prompt: str) -> str:
+        prompts.append(prompt)
+        return next(replies)
+
+    monkeypatch.setattr('builtins.input', _answer)
+    assert _cli.main(['init', '--project', 'demo']) == 130
+    assert 'Exclude them too? [y/N] ' in prompts
+    output = capsys.readouterr().out
+    assert 'already included:\n  keys/id_rsa' in output
+    assert 'Excluded 3 files.' in output
 
 
 def test_init_existing_project_with_local_publication_offers_prepare(
@@ -1476,11 +1504,14 @@ def test_init_relocation_registry_collision_preserves_existing_config(
     assert alpha_path.read_text() == original
 
 
+@pytest.mark.parametrize('retry', [False, True])
 def test_init_relocation_reserves_new_source_before_saving_configuration(
     tmp_path: Path,
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    *,
+    retry: bool,
 ) -> None:
     old_source = make_repo('old', files={'README.md': 'old\n'})
     new_source = make_repo('new', files={'README.md': 'new\n'})
@@ -1508,9 +1539,12 @@ def test_init_relocation_reserves_new_source_before_saving_configuration(
     ) -> None:
         registry = cast('dict[str, str]', json.loads(paths.registry.read_text(encoding='utf-8')))
         reservation_seen.append(registry == {str(new_source.resolve()): actual_project.name})
+        if retry and len(reservation_seen) == 1:
+            raise PubanonError('cannot save project configuration')
         real_save_project(actual_paths, actual_project)
 
-    answers = iter([('Move this project to the new source path? [y/n] ', 'y')])
+    attempts = 2 if retry else 1
+    answers = iter([('Move this project to the new source path? [y/n] ', 'y')] * attempts)
 
     def _confirm(prompt: str) -> str:
         expected_prompt, answer = next(answers)
@@ -1521,13 +1555,18 @@ def test_init_relocation_reserves_new_source_before_saving_configuration(
     monkeypatch.setattr(_config, 'save_project', _save_after_reservation)
     monkeypatch.chdir(new_source)
 
+    if retry:
+        assert _cli.main(['init', '--project', 'demo', '--relocate']) == 1
+        assert 'pubanon init --project=demo --relocate' in capsys.readouterr().err
     assert _cli.main(['init', '--project', 'demo', '--relocate']) == 0
     assert next(answers, None) is None
-    assert reservation_seen == [True]
+    assert reservation_seen == [True] * attempts
     output = capsys.readouterr().out
     assert 'Relocated project demo' in output
     assert 'current source repository' in output
-    assert 'Next: pubanon repo create --project=demo' in output
+    assert 'Next: pubanon repo create' in output
+    if not retry:
+        assert 'Next: pubanon repo create --project=demo' in output
     assert escape((paths.config_dir / 'projects' / 'demo.toml').as_posix()) not in output
 
 
@@ -1698,7 +1737,37 @@ def test_init_resume_can_back_up_a_group_choice(
     assert project.deny == ('docs/worknotes/**',)
 
 
-def test_init_resumed_draft_still_requires_final_save(
+def test_init_resume_reopens_unmatched_files_after_global_exclusion_removed(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = make_repo(files={'README.md': 'public\n', 'notes.txt': 'local\n'})
+    paths, original, _ = configure(tmp_path, monkeypatch)
+    _config.save_global(
+        paths, replace(original, ignored_files=('notes.txt',)), paths.global_config.read_bytes()
+    )
+    monkeypatch.chdir(source)
+    replies = iter(['r', 'i', 'c', 'publication-owner'])
+
+    def _answer(_prompt: str) -> str:
+        answer = next(replies, None)
+        if answer is None:
+            raise KeyboardInterrupt
+        return answer
+
+    monkeypatch.setattr('builtins.input', _default_route(_answer))
+    assert _cli.main(['init', '--project', 'demo']) == 130
+    _config.save_global(paths, original, paths.global_config.read_bytes())
+    replies = iter(['r', 'e', 'c', '', '', '', '', '', '', '', 's'])
+    assert _cli.main(['init', '--project', 'demo']) == 0
+    project = _config.load_project(paths, 'demo')
+    assert project.owner == 'publication-owner'
+    assert project.allow == ('README.md',)
+    assert project.deny == ('notes.txt',)
+
+
+def test_init_resumed_draft_requires_final_save(
     tmp_path: Path,
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -1763,6 +1832,32 @@ def test_init_resumes_each_repository_setting_answer(
         pull_requests=False,
         discussions=False,
     )
+
+
+def test_init_resuming_group_review_asks_about_newly_eligible_credentials(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    answers: Script,
+) -> None:
+    source = make_repo(files={'README.md': 'public', 'id_rsa': 'fixture'})
+    paths, _, _ = configure(tmp_path, monkeypatch)
+    monkeypatch.chdir(source)
+    draft = _init_draft.Draft(
+        source,
+        _source.pin(source, 'HEAD').commit,
+        self_publication=False,
+        phase='groups',
+        reviewing=True,
+    )
+    _init_draft.save(paths, 'demo', draft)
+    answers(
+        [
+            ('Saved setup: [r]esume / [s]tart over / [q]uit: ', 'r'),
+            ('Include it? [i]nclude / [e]xclude / [b]ack / [q]uit: ', 'q'),
+        ]
+    )
+    assert _cli.main(['init', '--project', 'demo']) == 130
 
 
 def test_init_retries_description_matching_sensitive_term(
@@ -2145,15 +2240,6 @@ def test_init_route_flag_preserves_prepared_candidate_and_other_settings(
     candidate_file = _records.candidate_path(paths, 'demo')
     candidate_bytes = candidate_file.read_bytes()
     store = paths.data_dir / 'projects' / 'demo' / 'store.git'
-    commit_bytes = subprocess.run(
-        ['git', '--git-dir', str(store), 'cat-file', 'commit', candidate.commit],
-        capture_output=True,
-        check=True,
-        env=git_env(),
-    ).stdout
-    timestamps = tuple(
-        line for line in commit_bytes.splitlines() if line.startswith((b'author ', b'committer '))
-    )
     stage_file = paths.data_dir / 'projects' / 'demo' / 'stage.toml'
     stage_file.write_bytes(b'staging-tracking-sentinel\n')
     fake_gh.write_text('[]')
@@ -2171,20 +2257,9 @@ def test_init_route_flag_preserves_prepared_candidate_and_other_settings(
     assert _config.fingerprint(global_config, changed) == candidate.fingerprint
     assert _records.load_candidate(paths, 'demo') == candidate
     assert candidate_file.read_bytes() == candidate_bytes
-    retained_commit = subprocess.run(
-        ['git', '--git-dir', str(store), 'cat-file', 'commit', candidate.commit],
-        capture_output=True,
-        check=True,
-        env=git_env(),
-    ).stdout
-    assert retained_commit == commit_bytes
     assert (
-        tuple(
-            line
-            for line in retained_commit.splitlines()
-            if line.startswith((b'author ', b'committer '))
-        )
-        == timestamps
+        git_text(store, 'show-ref', '--verify', '--hash', _candidate.CANDIDATE_REF)
+        == candidate.commit
     )
     assert stage_file.read_bytes() == b'staging-tracking-sentinel\n'
     assert gh_calls(tmp_path) == calls_before
@@ -2213,7 +2288,7 @@ def test_init_route_flag_refuses_incomplete_saved_project_without_rewriting(
     assert project_file.read_bytes() == incomplete
 
 
-def test_init_same_source_uses_idempotent_registry_update(
+def test_init_same_source_restores_registration_without_rewriting_settings(
     tmp_path: Path,
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -2238,17 +2313,19 @@ def test_init_same_source_uses_idempotent_registry_update(
     )
     monkeypatch.chdir(source)
 
-    def _unexpected_install(_paths: _config.Paths, _project: _config.ProjectConfig) -> None:
-        pytest.fail('same-source init used the installation visibility boundary')
-
-    monkeypatch.setattr(_config, 'install_project', _unexpected_install)
+    project_file = paths.project_file(project.name)
+    before = b'# Keep this comment.\n' + project_file.read_bytes()
+    project_file.write_bytes(before)
+    paths.registry.unlink()
 
     assert _cli.main(['init', '--project', project.name]) == 0
+    assert project_file.read_bytes() == before
+    assert _config.registry_lookup(paths, source) == project.name
     output = capsys.readouterr().out
     assert 'Refreshed source registration' in output
     assert 'project demo' in output
     assert 'Next: pubanon repo create' in output
-    assert escape((paths.config_dir / 'projects' / 'demo.toml').as_posix()) not in output
+    assert escape(project_file.as_posix()) not in output
 
 
 @pytest.mark.parametrize(
@@ -2685,33 +2762,6 @@ def test_init_yes_refuses_policy_proposals_without_writing_project(
     assert not (paths.data_dir / 'projects' / 'demo').exists()
 
 
-@pytest.mark.parametrize('answer', [None, False, True])
-def test_project_from_draft_keeps_or_replaces_the_saved_sections_answer(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: bool | None
-) -> None:
-    source = tmp_path / 'source'
-    source.mkdir()
-    paths, global_config, project = configure(tmp_path, monkeypatch, source)
-    saved = _config.ReleasePageSettings(
-        enabled=True, changelog_section=False, changelog_heading='## Version {version}'
-    )
-    project = replace(project, release_page=saved)
-    draft = _init_draft.Draft(
-        source,
-        'a' * 40,
-        self_publication=False,
-        release_pages=True,
-        release_page_sections=answer,
-    )
-
-    proposed = _init._project_from_draft(
-        _context.ProjectContext(paths, global_config, project), (), draft
-    )
-
-    expected = saved if answer is None else replace(saved, changelog_section=answer)
-    assert proposed.project.release_page == expected
-
-
 def test_project_from_draft_omits_reserved_case_variants_from_proposed_groups(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -2729,6 +2779,29 @@ def test_project_from_draft_omits_reserved_case_variants_from_proposed_groups(
     )
 
     assert proposed.project.allow == ('README.md',)
+
+
+@pytest.mark.parametrize('answer', [None, False, True])
+def test_project_from_draft_uses_the_changelog_sections_answer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, answer: bool | None
+) -> None:
+    source = tmp_path / 'source'
+    source.mkdir()
+    paths, global_config, project = configure(tmp_path, monkeypatch, source)
+    draft = _init_draft.Draft(
+        source,
+        'a' * 40,
+        self_publication=False,
+        release_pages=True,
+        release_page_sections=answer,
+    )
+
+    proposed = _init._project_from_draft(
+        _context.ProjectContext(paths, global_config, project), (), draft
+    )
+
+    expected = _config.ReleasePageSettings(enabled=True, changelog_section=answer)
+    assert proposed.project.release_page == expected
 
 
 @pytest.mark.parametrize(

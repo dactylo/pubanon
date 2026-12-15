@@ -7,7 +7,6 @@ from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, replace
 from datetime import datetime
 from pathlib import Path, PurePosixPath
-from typing import Literal
 
 from pubanon._changelog import is_strict_version, version_from_tag
 from pubanon._config import (
@@ -24,7 +23,7 @@ from pubanon._config import (
 from pubanon._errors import PubanonError
 from pubanon._gate import gate_unit
 from pubanon._run import OID_HEX, git_failure_fact, run_git
-from pubanon._snapshots import _inspection, _records, _store
+from pubanon._snapshots import _inspection, _records, _store, _withdrawal, _withdrawals
 from pubanon._snapshots._records import (
     STATE_RETAINED,
     STATE_UNKNOWN_OUTCOME,
@@ -47,24 +46,41 @@ _OID_PATTERN = re.compile(OID_HEX)
 
 
 @dataclass(frozen=True)
+class WithdrawalInputs:
+    """Hold a withdrawal derived under the project lock and all known publication IDs.
+
+    Attributes:
+        line: Kept and withdrawn publications and tags from the frozen
+            prestate.
+        publications: Complete local catalog including deleted and archived
+            publications.
+    """
+
+    line: _withdrawal.Withdrawal
+    publications: frozenset[str]
+
+
+@dataclass(frozen=True)
 class CandidateInputs:
     """Group the source facts used to build one candidate.
 
-    The first four positional constructor inputs provide the exact source
-    snapshot, pinned selector, optional release version, and optional commit
-    message. The version is omitted or has strict `X.Y.Z` form. Callers select
-    the source and apply all path and blob gates before construction; these
-    inputs do not establish complete host or publication acceptance.
-
-    Replacement selection and scope are supplied together or both omitted.
-    Omitting `prestate` makes construction read the current advisory-store main
-    and tags.
+    Callers select the source and apply path and blob gates first. These inputs
+    alone do not establish host or publication acceptance. Supply `replaces`
+    and `replace_scope` together or omit both.
 
     Attributes:
-        prestate: Optional published main and tags captured before
-            construction.
-        replaces: Resolved old publication commit to correct.
-        replace_scope: Correct one publication or replace all history.
+        snapshot: Exact selected source entries.
+        pinned: Source commit and selector that supplied the entries.
+        version: Strict `X.Y.Z` version, or `None` for no explicit version.
+        message: Commit message override. Pass `None` to inherit the selected
+            message for a correction or full replacement, or to generate a
+            message otherwise.
+        prestate: Published main and tags, or `None` to read the store.
+        replaces: Publication to replace or, for a withdrawal, to keep.
+        replace_scope: Correct one publication, replace all history or withdraw
+            after the kept commit.
+        withdrawal: Frozen history required exactly for a withdrawal.
+            Its kept commit must equal `replaces`.
     """
 
     snapshot: Snapshot
@@ -73,7 +89,8 @@ class CandidateInputs:
     message: str | None
     prestate: tuple[str | None, dict[str, str]] | None = None
     replaces: str | None = None
-    replace_scope: Literal['one', 'all'] | None = None
+    replace_scope: _records.ReplaceScope | None = None
+    withdrawal: WithdrawalInputs | None = None
 
 
 @dataclass(frozen=True)
@@ -89,8 +106,13 @@ class _BuildMetadata:
     message: str | None
 
 
-def _complete_unreplayed(record: CandidateRecord, metadata: _BuildMetadata) -> CandidateRecord:
-    """Complete all-history and latest-publication corrections without replay."""
+def _complete_unreplayed(
+    record: CandidateRecord, metadata: _BuildMetadata, withdrawal: WithdrawalInputs | None
+) -> CandidateRecord:
+    """Set the tip and final tags for replacements that need no replay."""
+    if withdrawal is not None:
+        tags = _withdrawal.withdrawal_poststate(withdrawal.line, record.commit, record.tag_intent)
+        return replace(record, tip=record.commit, poststate_tags=tags)
     if record.replaces is None or (record.replace_scope != 'all' and metadata.descendants):
         return record
     tags = dict(record.prestate_tags) if record.replace_scope == 'one' else {}
@@ -107,27 +129,6 @@ def _oids(output: bytes, count: int, failure: str) -> list[str]:
     if len(lines) != count:
         raise PubanonError(failure)
     return [parse_oid(line, failure) for line in lines]
-
-
-def _replacement_parent_graph(store: Path, main: str) -> dict[str, tuple[str, ...]]:
-    """Read the parent graph once without requiring all earlier history to be linear."""
-    result = run_git(
-        ['--git-dir', str(store.absolute()), 'rev-list', '--parents', main],
-        cwd=store,
-        check=False,
-    )
-    if result.returncode != 0:
-        raise PubanonError('cannot read local publication history', fact=git_failure_fact(result))
-    graph: dict[str, tuple[str, ...]] = {}
-    for line in result.stdout.splitlines():
-        fields = line.split()
-        if not fields or any(re.fullmatch(OID_HEX.encode(), field) is None for field in fields):
-            raise PubanonError('Git returned invalid publication history')
-        oid, *parents = (field.decode('ascii') for field in fields)
-        if oid in graph:
-            raise PubanonError('Git returned invalid publication history')
-        graph[oid] = tuple(parents)
-    return graph
 
 
 def git_result(
@@ -207,7 +208,7 @@ def _write_blobs(store: Path, snapshot: Snapshot) -> list[str]:
 
 def _write_trees(store: Path, contents: dict[str, list[tuple[bytes, bytes]]]) -> str:
     """Write candidate trees in one batch per directory depth."""
-    root_oid: str | None = None
+    root_oid = None
     depths = sorted(
         {directory.count('/') + bool(directory) for directory in contents},
         reverse=True,
@@ -298,17 +299,19 @@ def outcome_unknown(record: CandidateRecord | None) -> bool:
 
 
 def parse_commit_fields(raw: bytes) -> tuple[str, tuple[str, ...], bytes, bytes]:
-    """Parse immutable tree, parents, author date, and message from one commit.
+    """Parse tree and parent IDs, trailing author fields and the commit message.
 
     Args:
         raw: Unmodified commit object bytes.
 
     Returns:
-        The tree ID, ordered parent IDs, author timestamp and timezone bytes,
-        and exact commit message bytes.
+        The tree ID, ordered parent IDs, the last two space-separated author
+        fields as bytes, and the exact message bytes. Timestamp and time zone
+        syntax are not checked.
 
     Raises:
-        PubanonError: Required metadata is malformed or missing.
+        PubanonError: The header separator is missing, the tree or author
+            header is missing or repeated, or a tree or parent ID is invalid.
     """
     headers, separator, message = raw.partition(b'\n\n')
     lines = headers.split(b'\n')
@@ -328,19 +331,21 @@ def parse_commit_fields(raw: bytes) -> tuple[str, tuple[str, ...], bytes, bytes]
 
 
 def commit_fields(store: Path, commit: str) -> tuple[str, tuple[str, ...], bytes, bytes]:
-    """Read immutable tree, parents, author date, and message from one commit.
+    """Read tree and parent IDs, trailing author fields and the commit message.
 
     Args:
         store: Bare candidate store containing the commit.
         commit: Commit object ID to read.
 
     Returns:
-        The tree ID, ordered parent IDs, author timestamp and timezone bytes,
-        and exact commit message bytes.
+        The tree ID, ordered parent IDs, the last two space-separated author
+        fields as bytes, and the exact message bytes. Timestamp and time zone
+        syntax are not checked.
 
     Raises:
-        PubanonError: The commit cannot be read or its required metadata is
-            malformed.
+        PubanonError: The commit cannot be read, the header separator is
+            missing, the tree or author header is missing or repeated, or a
+            tree or parent ID is invalid.
     """
     return parse_commit_fields(
         git_result(
@@ -356,6 +361,11 @@ def publication_archive(paths: Paths, project: str, commit: str) -> bool:
 
     Conflicting or symbolic references are refused; similarly prefixed child
     references are not evidence for the exact publication.
+
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        commit: Full lowercase hexadecimal commit ID (40 or 64 digits).
 
     Raises:
         PubanonError: The archive is symbolic, conflicting, or unreadable.
@@ -396,10 +406,18 @@ def publication_record(
 ) -> _records.PublicationRecord:
     """Derive one confirmation record from frozen candidate facts and objects.
 
-    `commit` must be the correction or one replay entry. A replay record
-    derives its tree, message, digest, provenance, and matching strict release
-    tag from the retained poststate and omits pinned-source data. The result is
-    not persisted.
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        candidate: Candidate containing the published commits and their
+            provenance.
+        commit: The prepared commit or the new commit of one replay entry.
+        confirmed_at: Time the publication was confirmed.
+
+    Returns:
+        An unsaved record with the pinned source for the prepared commit or
+        replay provenance in place of a pinned source for a replayed commit.
+        Replay metadata comes from the new commit and final tags.
 
     Raises:
         PubanonError: Required replay objects or retained replacement state are
@@ -426,6 +444,7 @@ def publication_record(
             ),
             None,
         )
+    replacement = entry is None and candidate.replace_scope != 'withdraw'
     return _records.PublicationRecord(
         commit=commit,
         tree=tree,
@@ -437,8 +456,8 @@ def publication_record(
         destination=candidate.destination,
         confirmed_at=confirmed_at,
         source_bookmark=candidate.source_bookmark if entry is None else entry.source_bookmark,
-        replaces=candidate.replaces if entry is None else None,
-        replace_scope=candidate.replace_scope if entry is None else None,
+        replaces=candidate.replaces if replacement else None,
+        replace_scope=candidate.replace_scope if replacement else None,
         derivation=None
         if entry is None
         else _records.Derivation(
@@ -455,7 +474,7 @@ def read_ref(store: Path, ref: str) -> str | None:
         ref: Fully qualified ref name to read.
 
     Returns:
-        The ref's OID, or `None` when the exact ref is absent.
+        The OID of the ref, or `None` when the exact ref is absent.
 
     Raises:
         PubanonError: Git cannot read the store or returns malformed ref data.
@@ -508,7 +527,7 @@ def regular_file_bytes(paths: Paths, project: str, commit: str, path: str) -> by
         path: Repository-relative POSIX path to read.
 
     Returns:
-        The file's bytes, or None when the path is not a regular file there.
+        File contents, or `None` when the path is not a regular file there.
 
     Raises:
         PubanonError: The store read fails or returns malformed tree data.
@@ -543,43 +562,6 @@ def regular_file_bytes(paths: Paths, project: str, commit: str, path: str) -> by
         store=store,
         failure='cannot read published file',
     )
-
-
-def replacement_descendants(store: Path, selected: str, main: str | None) -> tuple[str, ...]:
-    """Prove linear main ancestry and return descendants after the selected commit.
-
-    Args:
-        store: Bare publication store holding the selected history.
-        selected: Published commit whose descendants will be replayed.
-        main: Published main tip, or `None` when nothing has been published.
-
-    Returns:
-        Descendants in oldest-first order, excluding `selected`; empty when
-        `selected` equals `main`.
-
-    Raises:
-        PubanonError: Main is missing, history cannot be read or is nonlinear,
-            or `selected` is outside main's ancestry.
-    """
-    if main is None:
-        raise PubanonError('nothing to replace; this would be the first publication')
-    graph = _replacement_parent_graph(store, main)
-    chain: list[str] = []
-    seen: set[str] = set()
-    current = main
-    while True:
-        if current in seen or current not in graph:
-            raise PubanonError('Git returned invalid publication history')
-        seen.add(current)
-        parents = graph[current]
-        if len(parents) > 1:
-            raise PubanonError('replacement history is not linear')
-        if current == selected:
-            return tuple(reversed(chain))
-        chain.append(current)
-        if not parents:
-            raise PubanonError('selected replacement is outside published main history')
-        current = parents[0]
 
 
 def require_known_outcome(record: CandidateRecord | None) -> None:
@@ -668,10 +650,13 @@ def replacement_version(version: str | None, tags: Sequence[str]) -> str | None:
         tags: Tags moving with the corrected publication.
 
     Returns:
-        The explicit or unambiguous inferred release version.
+        The supplied version, including for an untagged publication. With no
+        version, infer it only from a sole strict `vX.Y.Z` tag. Otherwise
+        return `None`.
 
     Raises:
-        PubanonError: An explicit version does not name a moved tag.
+        PubanonError: Tags are moving and the supplied version is invalid or
+            does not match one of them.
     """
     if version is None and len(tags) == 1:
         return version_from_tag(tags[0])
@@ -692,10 +677,19 @@ def _build_metadata(
     """Resolve parents and message from frozen Git objects and release selections."""
     if (inputs.replaces is None) != (inputs.replace_scope is None):
         raise PubanonError('replacement selection and scope must be supplied together')
+    if (inputs.replace_scope == 'withdraw') != (inputs.withdrawal is not None):
+        raise PubanonError('withdrawal selection and history must be supplied together')
+    if inputs.withdrawal is not None:
+        kept = inputs.withdrawal.line.kept
+        if kept != inputs.replaces:
+            raise PubanonError('withdrawal history does not match the kept release')
+        if tag_intent_for(inputs.version) in prestate_tags:
+            raise PubanonError('intended tag is already published')
+        return _BuildMetadata((kept,), (), None, None, (), inputs.version, inputs.message)
     if inputs.replaces is None:
         parents = () if parent is None else (parent,)
         return _BuildMetadata(parents, (), None, None, (), inputs.version, inputs.message)
-    descendants = replacement_descendants(store, inputs.replaces, parent)
+    descendants = _store.replacement_descendants(store, inputs.replaces, parent)
     old_tree, old_parents, _date, raw_message = commit_fields(store, inputs.replaces)
     if inputs.replace_scope == 'all' and inputs.replaces != parent:
         raise PubanonError('replacement all must select the published tip')
@@ -731,7 +725,7 @@ def build_candidate(
 
     The caller must hold the project lock for the complete operation and must
     first select the source and apply source path and blob gates. Construction
-    gates identity, commit message, and tag intent; it does not establish
+    gates identity, commit message, and tag intent. It does not establish
     complete source, content, host, or publication acceptance. Replacement
     selection and scope must be paired. Earlier replacements produce an
     incomplete candidate that requires replay.
@@ -747,8 +741,10 @@ def build_candidate(
 
     Raises:
         PubanonError: A candidate exists or construction fails closed.
+        KeyboardInterrupt: Saving the candidate was interrupted before record
+            replacement. The candidate ref has already been updated.
     """
-    if _records.candidate_path(paths, p.name).exists():
+    if _records.candidate_path(paths, p.name).exists(follow_symlinks=False):
         raise PubanonError('a snapshot is already prepared')
     store = _store.store_path(paths, p.name)
     if inputs.prestate is None:
@@ -787,15 +783,12 @@ def build_candidate(
         )
 
     commit = _write_commit()
-    if commit == inputs.replaces:
-        # Equal objects in the same second still need a distinct correction ID.
-        env['GIT_AUTHOR_DATE'] = env['GIT_COMMITTER_DATE'] = f'{epoch + 1} +0000'
+    while commit == inputs.replaces or (
+        inputs.withdrawal is not None and commit in inputs.withdrawal.publications
+    ):
+        epoch += 1
+        env['GIT_AUTHOR_DATE'] = env['GIT_COMMITTER_DATE'] = f'{epoch} +0000'
         commit = _write_commit()
-    git_result(
-        ['update-ref', '--no-deref', CANDIDATE_REF, commit],
-        store=store,
-        failure='cannot anchor snapshot commit',
-    )
     record = CandidateRecord(
         commit=commit,
         tree=tree,
@@ -817,6 +810,12 @@ def build_candidate(
         replaces=inputs.replaces,
         replace_scope=inputs.replace_scope,
     )
-    record = _complete_unreplayed(record, metadata)
+    record = _complete_unreplayed(record, metadata, inputs.withdrawal)
+    _withdrawals.refuse_withdrawn_candidate(paths, p.name, record)
+    git_result(
+        ['update-ref', '--no-deref', CANDIDATE_REF, commit],
+        store=store,
+        failure='cannot anchor snapshot commit',
+    )
     save_candidate(paths, p.name, record)
     return record

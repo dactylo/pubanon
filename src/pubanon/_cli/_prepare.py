@@ -6,7 +6,7 @@ import os
 import sys
 import tomllib
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Literal, cast
+from typing import TYPE_CHECKING, cast
 
 from pubanon import (
     _changelog,
@@ -16,7 +16,17 @@ from pubanon import (
 from pubanon._cli import _context, _selection, _status
 from pubanon._errors import OperationCanceled, PubanonError
 from pubanon._gate import first_match, gate_unit, match_excerpt
-from pubanon._snapshots import _candidate, _records, _reports, _rewrite, _source, _verification
+from pubanon._snapshots import (
+    _candidate,
+    _history,
+    _records,
+    _reports,
+    _rewrite,
+    _source,
+    _store,
+    _verification,
+    _withdrawal,
+)
 from pubanon._terminal import (
     confirm,
     detail,
@@ -46,12 +56,17 @@ class PrepareOptions:
 
     Attributes:
         source: Source revision to pin before reading committed files.
-        version: Requested release version, or None for automatic detection.
-        message: Commit-message override, or None for the generated message.
+        version: Requested release version, or `None` to infer it when
+            possible.
+        message: Commit-message override. With `None`, a correction or full
+            replacement inherits the selected message. Other publications use a
+            generated message.
         acknowledge_new_paths: Whether inclusion of new paths is acknowledged.
         yes: Whether preparation must proceed without interactive confirmation.
-        replacement: Published-snapshot selector to replace, or None for a new
-            snapshot.
+        replacement: Published snapshot to correct or replace, or `None` for a
+            new publication or withdrawal.
+        withdrawal: Published release to keep when withdrawing later
+            publications.
     """
 
     source: str
@@ -60,6 +75,7 @@ class PrepareOptions:
     acknowledge_new_paths: bool
     yes: bool
     replacement: str | None = None
+    withdrawal: str | None = None
 
 
 @dataclass(frozen=True)
@@ -73,7 +89,9 @@ class _PreparePlan:
     published: tuple[str | None, dict[str, str]]
     version: str | None
     replaces: str | None = None
-    replace_scope: Literal['one', 'all'] | None = None
+    replace_scope: _records.ReplaceScope | None = None
+    withdrawal: _candidate.WithdrawalInputs | None = None
+    base_label: str = 'the last release'
 
 
 def _build_candidate(plan: _PreparePlan, options: PrepareOptions) -> _records.CandidateRecord:
@@ -90,6 +108,7 @@ def _build_candidate(plan: _PreparePlan, options: PrepareOptions) -> _records.Ca
             prestate=plan.published,
             replaces=plan.replaces,
             replace_scope=plan.replace_scope,
+            withdrawal=plan.withdrawal,
         ),
     )
     if record.replaces is not None:
@@ -142,12 +161,12 @@ def _file_gate_findings(entry: _source.Entry, rules: Mapping[RuleClass, tuple[st
 def _new_paths(
     ctx: _context.ProjectContext,
     snapshot: _source.Snapshot,
-    main: str | None,
+    base: str | None,
 ) -> list[str]:
-    """Return sanitized paths absent from the last local published state."""
-    if main is None:
+    """Return sanitized paths absent from the selected publication base."""
+    if base is None:
         return [entry.path for entry in snapshot]
-    old_paths = set(_reports.tree_paths(ctx.paths, ctx.project.name, main))
+    old_paths = set(_reports.tree_paths(ctx.paths, ctx.project.name, base))
     return [entry.path for entry in snapshot if entry.path not in old_paths]
 
 
@@ -199,7 +218,7 @@ def _require_changelog_version(
     snapshot: _source.Snapshot,
     version: str | None,
 ) -> None:
-    """Refuse a tagged release unless it is the changelog's newest recognized version."""
+    """Match a release tag to the newest recognized changelog heading, if any."""
     if version is None:
         return
     page = settings or _config.ReleasePageSettings()
@@ -255,7 +274,8 @@ def _require_no_prepared_candidate(ctx: _context.ProjectContext) -> None:
                 f'then {project_command(ctx.project.name, "prepare", selection)}'
             ),
         )
-    version = f'for {escape(record.tag_intent)}' if record.tag_intent else 'without a version tag'
+    tags = _reports.snapshot_tags(record)
+    version = f'for {tags}' if tags else 'without a version tag'
     raise PubanonError(
         f'a snapshot is already prepared {version}',
         recovery=(
@@ -296,6 +316,26 @@ def _run_gates(ctx: _context.ProjectContext, snapshot: _source.Snapshot) -> None
                 '  Commit source edits before rerunning pubanon prepare.'
             ),
         )
+
+
+def _select_withdrawal(
+    ctx: _context.ProjectContext, selector: str, published: tuple[str | None, dict[str, str]]
+) -> _candidate.WithdrawalInputs:
+    """Resolve the kept release and freeze its published line and collision set."""
+    if selector == 'latest':
+        raise PubanonError('withdrawal selector must be a published version tag or commit prefix')
+    project = ctx.project.name
+    entries = _history.publications(ctx.paths, project, include_deleted=True)
+    kept = _history.select_publication(
+        ctx.paths, project, selector, include_deleted=True, entries=entries
+    ).commit
+    store = _store.candidate_store_path(ctx.paths, project)
+    main, tags = published
+    descendants = _store.replacement_descendants(store, kept, main)
+    return _candidate.WithdrawalInputs(
+        _withdrawal.derive_withdrawal(store, kept, descendants, tags),
+        frozenset(entry.commit for entry in entries),
+    )
 
 
 def _show_source_selection(
@@ -353,13 +393,25 @@ def _plan_prepare_locked(
         coordinates=(ctx.project.owner, _config.stage_repository(ctx.project)),
     )
     _require_no_prepared_candidate(ctx)
-    replaces, scope = (
-        _rewrite.resolve_replacement(ctx.paths, ctx.project.name, options.replacement)
-        if options.replacement is not None
-        else (None, None)
-    )
     tag_intent = _candidate.tag_intent_for(options.version)
     published = _candidate.published_refs(ctx.paths, ctx.project.name)
+    scope = None
+    replaces = None
+    withdrawal = None
+    base_label = 'the last release'
+    if options.withdrawal is not None:
+        withdrawal = _select_withdrawal(ctx, options.withdrawal, published)
+        replaces, scope = withdrawal.line.kept, 'withdraw'
+        versions = _withdrawal.tag_order(
+            tag
+            for tag, oid in published[1].items()
+            if oid == replaces and _changelog.version_from_tag(tag) is not None
+        )
+        base_label = versions[-1] if versions else display_commit(replaces)
+    elif options.replacement is not None:
+        replaces, scope = _rewrite.resolve_replacement(
+            ctx.paths, ctx.project.name, options.replacement
+        )
     moved_tags = tuple(
         tag for tag, oid in published[1].items() if oid == replaces and scope == 'one'
     )
@@ -409,11 +461,24 @@ def _plan_prepare_locked(
             ),
         )
     _require_changelog_version(ctx.project.release_page, sanitized, version)
-    new_paths = _new_paths(ctx, sanitized, published[0])
+    new_paths = _new_paths(ctx, sanitized, replaces if scope == 'withdraw' else published[0])
     if new_paths:
-        _selection.show_new_paths(ctx, new_paths, show=published[0] is not None)
+        _selection.show_new_paths(
+            ctx, new_paths, show=published[0] is not None, base_label=base_label
+        )
     _run_gates(ctx, sanitized)
-    return _PreparePlan(ctx, sanitized, pinned, new_paths, published, version, replaces, scope)
+    return _PreparePlan(
+        ctx,
+        sanitized,
+        pinned,
+        new_paths,
+        published,
+        version,
+        replaces,
+        scope,
+        withdrawal,
+        base_label,
+    )
 
 
 def prepare_locked(
@@ -446,14 +511,23 @@ def prepare_locked(
                 ),
             )
         if not confirm(
-            f'Include these {len(plan.new_paths)} files that were not in the last release?'
+            f'Include these {len(plan.new_paths)} files that were not in {plan.base_label}?'
         ):
-            raise OperationCanceled('Canceled. Nothing was created.')
+            raise OperationCanceled(
+                'Canceled. No snapshot was created. Saved file choices and path reports are kept.'
+            )
     return _build_candidate(plan, options)
 
 
 def command_prepare(args: argparse.Namespace) -> None:
     """Prepare one retained snapshot without host contact.
+
+    Args:
+        args: Parsed `prepare` options for `project`. Use `continue_rewrite`
+            without construction options. Otherwise `source` defaults to `HEAD`
+            and `version` and `message` are optional. Choose at most one of
+            `replace` and `withdraw_after`. `yes` does not imply
+            `acknowledge_new_paths`.
 
     Raises:
         PubanonError: Configuration, source selection, current gates, or
@@ -479,6 +553,7 @@ def command_prepare(args: argparse.Namespace) -> None:
                     args.acknowledge_new_paths,
                     args.yes,
                     args.replace,
+                    args.withdraw_after,
                 ),
             )
             if record.replaces is not None and record.tip is None:
@@ -499,8 +574,8 @@ def command_prepare(args: argparse.Namespace) -> None:
                 if record.tip is not None
                 else 'Snapshot preparation incomplete'
             )
-            print(terminal_field('Version', escape(record.tag_intent or 'untagged')))
-            detail_fields([('Operation', 'replacement')])
+            print(terminal_field('Version', _reports.snapshot_tags(record) or 'untagged'))
+            detail_fields([('Operation', _reports.snapshot_operation(record))])
             print('\n'.join(_status.rewrite_status(paths, name, record)))
             if record.tip is None:
                 next_step(project_command(name, 'prepare', f'--project={name}', '--continue'))

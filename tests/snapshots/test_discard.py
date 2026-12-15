@@ -19,7 +19,9 @@ from pubanon._snapshots import (
     _rewrite,
     _source,
     _store,
+    _verification,
 )
+from tests._cli import PublishedLine
 from tests._git import RunGitOptions, git_bytes
 from tests.snapshots.test_candidate import (
     build,
@@ -76,58 +78,6 @@ def test_discard_deletes_symbolic_private_ref_without_changing_main(tmp_path: Pa
     assert git_bytes(store, 'for-each-ref', '--format=%(refname)', _candidate.CANDIDATE_REF) == b''
 
 
-@pytest.mark.parametrize('corrupt', [b'', b'commit = "partial'])
-def test_discard_force_removes_unreadable_candidate_state(
-    corrupt: bytes,
-    tmp_path: Path,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    paths, project, record = build(tmp_path)
-    project_dir = paths.data_dir / 'projects' / project.name
-    record_path = project_dir / 'candidate.toml'
-    inspect = project_dir / 'inspections' / record.commit
-    inspect.mkdir(parents=True)
-    (inspect / 'edited.txt').write_text('dirty\n', encoding='utf-8')
-    record_path.write_bytes(corrupt)
-
-    _discard.discard(paths, project.name, force=True)
-
-    assert capsys.readouterr().out.count('could not be verified from the malformed') == 1
-    assert not record_path.exists()
-    assert (inspect / 'edited.txt').read_text() == 'dirty\n'
-    store = _store.store_path(paths, project.name)
-    assert git_bytes(store, 'for-each-ref', '--format=%(refname)', _candidate.CANDIDATE_REF) == b''
-
-
-@pytest.mark.parametrize('conflict', ['symbolic', 'wrong-object', 'provenance'])
-def test_discard_force_retains_conflicting_confirmation_evidence(
-    tmp_path: Path, conflict: str
-) -> None:
-    paths, project, record = build(tmp_path)
-    bookmark = _source.SourceBookmark(
-        project.source_path,
-        project.source_path / '.git',
-        _source.bookmark_ref(project.name, record.commit),
-    )
-    record = replace(record, source_bookmark=bookmark)
-    _candidate.save_candidate(paths, project.name, record)
-    _history.record_publication(paths, project, record)
-    store = _store.store_path(paths, project.name)
-    ref = _records.publication_ref(record.commit)
-    if conflict != 'provenance':
-        _records.publication_path(paths, project.name, record.commit).unlink()
-        if conflict == 'symbolic':
-            git_bytes(store, 'symbolic-ref', ref, _candidate.CANDIDATE_REF)
-        else:
-            git_bytes(store, 'update-ref', ref, record.tree)
-    else:
-        record = replace(record, pinned=record.pinned._replace(commit='c' * 40))
-        _candidate.save_candidate(paths, project.name, record)
-    with pytest.raises(PubanonError):
-        _discard.discard(paths, project.name, force=True)
-    assert _records.load_candidate(paths, project.name) == record
-
-
 def test_discard_ignores_similarly_prefixed_archive_reference(tmp_path: Path) -> None:
     paths, project, record = build(tmp_path)
     store = _store.store_path(paths, project.name)
@@ -165,6 +115,86 @@ def test_discard_protects_unknown_outcome_until_forced(
     assert not inspect.exists()
     store = _store.store_path(paths, project_config.name)
     assert git_bytes(store, 'for-each-ref', '--format=%(refname)', _candidate.CANDIDATE_REF) == b''
+
+
+@pytest.mark.parametrize('filename', ['candidate.toml', 'rewrite.toml'])
+def test_discard_requires_force_for_dangling_record(tmp_path: Path, filename: str) -> None:
+    paths, project, _ = build(tmp_path)
+    record = paths.project_data(project.name) / filename
+    record.unlink(missing_ok=True)
+    record.symlink_to(tmp_path / 'missing')
+    with pytest.raises(PubanonError) as error:
+        _discard.discard(paths, project.name, force=False)
+    if filename == 'candidate.toml':
+        message = error.value.render()
+        assert message.count('publish --resolve') == 1
+        assert 'discard --force' not in message
+    assert record.is_symlink()
+    assert _discard.discard(paths, project.name, force=True)
+    assert not record.is_symlink()
+
+
+@pytest.mark.parametrize('corrupt', [b'', b'commit = "partial'])
+def test_discard_force_removes_unreadable_candidate_state(
+    corrupt: bytes,
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths, project, record = build(tmp_path)
+    project_dir = paths.data_dir / 'projects' / project.name
+    record_path = project_dir / 'candidate.toml'
+    inspect = project_dir / 'inspections' / record.commit
+    inspect.mkdir(parents=True)
+    (inspect / 'edited.txt').write_text('dirty\n', encoding='utf-8')
+    record_path.write_bytes(corrupt)
+
+    _discard.discard(paths, project.name, force=True)
+
+    warning = capsys.readouterr().out
+    assert 'Source-bookmark cleanup could not be verified' in warning
+    assert 'push' in warning
+    assert 'evidence' in warning
+    assert not record_path.exists()
+    assert (inspect / 'edited.txt').read_text() == 'dirty\n'
+    store = _store.store_path(paths, project.name)
+    assert git_bytes(store, 'for-each-ref', '--format=%(refname)', _candidate.CANDIDATE_REF) == b''
+
+
+@pytest.mark.parametrize('conflict', ['symbolic', 'wrong-object', 'provenance'])
+def test_discard_force_retains_conflicting_confirmation_evidence(
+    tmp_path: Path, conflict: str
+) -> None:
+    paths, project, record = build(tmp_path)
+    bookmark = _source.SourceBookmark(
+        project.source_path,
+        project.source_path / '.git',
+        _source.bookmark_ref(project.name, record.commit),
+    )
+    record = replace(record, source_bookmark=bookmark)
+    _candidate.save_candidate(paths, project.name, record)
+    _history.record_publication(paths, project, record)
+    store = _store.store_path(paths, project.name)
+    ref = _records.publication_ref(record.commit)
+    inspection = _inspection.inspection_path(paths, project.name, record.commit)
+    inspection.mkdir(parents=True)
+    edit = inspection / 'edited.txt'
+    edit.write_text('keep this edit')
+    if conflict != 'provenance':
+        _records.publication_path(paths, project.name, record.commit).unlink()
+        if conflict == 'symbolic':
+            git_bytes(store, 'symbolic-ref', ref, _candidate.CANDIDATE_REF)
+            reason = 'publication archive reference is not a direct ref'
+        else:
+            git_bytes(store, 'update-ref', ref, record.tree)
+            reason = 'publication archive reference conflicts with snapshot'
+    else:
+        record = replace(record, pinned=record.pinned._replace(commit='c' * 40))
+        _candidate.save_candidate(paths, project.name, record)
+        reason = 'publication record conflicts with snapshot provenance'
+    with pytest.raises(PubanonError, match=reason):
+        _discard.discard(paths, project.name, force=True)
+    assert edit.read_text() == 'keep this edit'
+    assert _records.load_candidate(paths, project.name) == record
 
 
 @pytest.mark.parametrize('force', [False, True])
@@ -244,7 +274,11 @@ def test_discard_reports_ref_failure_and_preserves_cleanup_policy(
     expected = r'exit status 7: diagnostic\x1b\\path'
     assert error.value.fact == (f'saved snapshot reference: {expected}' if force else expected)
     assert _records.load_candidate(paths, project.name) == (None if force else record)
-    assert error.value.recovery == ('pubanon repo restore --to local' if force else None)
+    assert 'pubanon discard' in (error.value.recovery or '')
+    monkeypatch.setattr(_discard, 'run_git', real_git)
+    assert _discard.discard(paths, project.name, force=False)
+    store = _store.store_path(paths, project.name)
+    assert git_bytes(store, 'for-each-ref', '--format=%(refname)', _candidate.CANDIDATE_REF) == b''
 
 
 @pytest.mark.slow
@@ -401,7 +435,7 @@ def test_force_discard_removes_record_with_broken_store(
     with pytest.raises(PubanonError) as exc_info:
         _discard.discard(paths, project.name, force=True)
 
-    assert 'pubanon repo restore --to local' in exc_info.value.render()
+    assert 'pubanon discard' in exc_info.value.render()
     assert not (paths.data_dir / 'projects' / project.name / 'candidate.toml').exists()
     if nested:
         assert git_bytes(tmp_path, 'for-each-ref') == ancestor_refs
@@ -462,3 +496,40 @@ def test_discard_removes_read_only_conflict_export(tmp_path: Path) -> None:
     finally:
         if directory.exists():
             _filesystem.remove_tree(directory)
+
+
+@pytest.mark.parametrize('state', ['retained', 'unknown-outcome', 'malformed'])
+def test_discard_notice_for_a_withdrawal(
+    published_line: Callable[..., PublishedLine],
+    state: str,
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    assert line.prepare('--withdraw-after', 'v3.2.0') == 0
+    paths, name = line.paths, line.project.name
+    record = line.candidate()
+    path = _records.candidate_path(paths, name)
+    review_copy = _verification.materialize_inspect(
+        paths, name, _verification.prove_objects(paths, name, record)
+    )
+    notices: list[str] = []
+
+    def notice(message: str) -> None:
+        assert review_copy.exists()
+        assert path.exists()
+        assert _candidate.read_ref(line.store, _candidate.CANDIDATE_REF) == record.commit
+        notices.append(message)
+
+    if state == 'unknown-outcome':
+        _records.save_candidate(paths, name, replace(record, state=_records.STATE_UNKNOWN_OUTCOME))
+        with pytest.raises(PubanonError) as refused:
+            _discard.discard(paths, name, force=False, notice=notice)
+        assert 'publish --resolve' in refused.value.render()
+        assert not notices
+        assert path.exists()
+        assert review_copy.exists()
+    else:
+        if state == 'malformed':
+            path.write_text('malformed')
+        assert _discard.discard(paths, name, force=state == 'malformed', notice=notice)
+        assert not path.exists()
+        assert len(notices) == (1 if state == 'retained' else 0)

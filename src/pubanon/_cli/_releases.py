@@ -110,6 +110,10 @@ def _preview(change: _releases.ReleaseChange) -> None:
 def command_list(args: argparse.Namespace) -> None:
     """List a bounded number of pages in the verified final repository.
 
+    Args:
+        args: Parsed `release list` options for `project`. `limit` is the
+            positive maximum number of pages to display.
+
     Raises:
         PubanonError: Configuration, destination verification, or the hosted
             listing fails.
@@ -131,6 +135,10 @@ def command_list(args: argparse.Namespace) -> None:
 
 def command_show(args: argparse.Namespace) -> None:
     """Show an explicit page and its complete hosted notes.
+
+    Args:
+        args: Parsed `release show` options for `project` and an exact release
+            `tag`.
 
     Raises:
         PubanonError: Configuration or destination verification fails, or the
@@ -219,11 +227,18 @@ def _write(args: argparse.Namespace, operation: Literal['create', 'edit']) -> No
         if not args.yes and not confirm(f'{operation.capitalize()} this release page?'):
             raise OperationCanceled('Canceled. Nothing was changed.')
         result = _releases.apply_change(ctx.paths, ctx.global_config, ctx.project, change)
-    output(f'Release page edited: {escape(result.page.url)}', kind='success')
+    url = _releases.page_url_text(result.page.url, draft=result.page.draft)
+    output(f'Release page edited: {url}', kind='success')
 
 
 def command_create(args: argparse.Namespace) -> None:
     """Create a page for an already published tag after confirmation.
+
+    Args:
+        args: Parsed `release create` options for `project` and a published
+            `tag`. Optional `title` and `notes_file` override creation
+            defaults.
+            `yes` skips confirmation.
 
     Raises:
         PubanonError: Publication or metadata checks fail, or the page write
@@ -237,6 +252,12 @@ def command_create(args: argparse.Namespace) -> None:
 def command_edit(args: argparse.Namespace) -> None:
     """Edit a page's title or notes after confirmation.
 
+    Args:
+        args: Parsed `release edit` options for `project` and an exact `tag`.
+            Supply at least one of `title`, `notes_file` and `refresh_notes`.
+            The two notes options are mutually exclusive. `yes` skips
+            confirmation.
+
     Raises:
         PubanonError: Publication or metadata checks fail, or the page write
             cannot be verified.
@@ -248,6 +269,11 @@ def command_edit(args: argparse.Namespace) -> None:
 
 def page_request(args: argparse.Namespace) -> _releases.PageRequest:
     """Build the release-page request from the publish and run page options.
+
+    Args:
+        args: Parsed `publish` or `run` options with at most one of
+            `release_page`, `no_release_page` and `release_notes_file`
+            selected.
 
     Raises:
         PubanonError: The notes file cannot be read or is not UTF-8.

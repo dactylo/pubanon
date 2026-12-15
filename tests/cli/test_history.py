@@ -26,7 +26,7 @@ from pubanon._snapshots import (
     _verification,
 )
 from pubanon._terminal import escape
-from tests._cli import prepare, record_publication, record_published_main
+from tests._cli import PublishedLine, prepare, record_publication, record_published_main
 from tests._git import git_env, remove_tree
 from tests._setup import configure
 
@@ -211,7 +211,6 @@ def test_history_delete_preserves_user_managed_source_worktree(
     source = make_repo(files={'README.md': 'public\n'})
     paths, project, candidate = prepare(tmp_path, source, monkeypatch)
     bookmark = _source.describe_bookmark(source, project.name, candidate.commit)
-    _source.ensure_bookmark(bookmark, candidate.pinned.commit)
     record_publication(paths, project, replace(candidate, source_bookmark=bookmark))
     _records.candidate_path(paths, project.name).unlink()
     worktree = tmp_path / 'user managed source'
@@ -250,7 +249,6 @@ def test_history_delete_rechecks_refs_after_confirmation(
     source = make_repo(files={'README.md': 'public\n'})
     paths, project, candidate = prepare(source.parent, source, monkeypatch)
     bookmark = _source.describe_bookmark(source, project.name, candidate.commit)
-    _source.ensure_bookmark(bookmark, candidate.pinned.commit)
     record_publication(paths, project, replace(candidate, source_bookmark=bookmark))
     _records.candidate_path(paths, project.name).unlink()
     subprocess.run(
@@ -491,6 +489,7 @@ def test_history_summary_uses_selected_parent_and_bounds_file_listing(
     record_published_main(paths, project, selected)
     capsys.readouterr()
 
+    monkeypatch.setenv('LC_ALL', 'C')
     assert _cli.main(['show', selected.commit, '--project', project.name]) == 0
     output = re.sub(r': +', ': ', capsys.readouterr().out)
     assert '25 files changed, 25 insertions(+)' in output
@@ -515,6 +514,33 @@ def test_show_prepared_snapshot_by_explicit_selector(
     assert candidate.commit in shown
     assert _cli.main(['inspect', '--project', project.name]) == 0
     assert _inspection.inspection_paths(paths, project.name)
+
+
+def test_show_refuses_prefix_shared_by_prepared_and_published_commits(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths, project, candidate = prepare(tmp_path, make_repo(), monkeypatch)
+    record_publication(paths, project, candidate)
+    prefix = candidate.commit[:8]
+    args = ['show', prefix, '--project', project.name]
+    assert _cli.main(args) == 0
+    capsys.readouterr()
+    suffix = '0' if candidate.commit[-1] != '0' else '1'
+    other = replace(candidate, commit=candidate.commit[:-1] + suffix)
+
+    def _load(_paths: _config.Paths, _name: str) -> _records.CandidateRecord:
+        return other
+
+    monkeypatch.setattr(_records, 'load_candidate', _load)
+    assert _cli.main(args) == 1
+    error = capsys.readouterr().err
+    assert 'ambiguous' in error
+    assert 'prepared' in error
+    assert candidate.commit in error
+    assert other.commit in error
 
 
 @pytest.mark.slow
@@ -658,7 +684,6 @@ def test_history_delete_confirms_exact_local_cleanup(
     source = make_repo(files={'README.md': 'public\n'})
     paths, project, candidate = prepare(source.parent, source, monkeypatch, version='1.2.3')
     bookmark = _source.describe_bookmark(source, project.name, candidate.commit)
-    _source.ensure_bookmark(bookmark, candidate.pinned.commit)
     candidate = replace(candidate, source_bookmark=bookmark)
     record_publication(paths, project, candidate)
     record_published_main(paths, project, candidate)
@@ -786,10 +811,6 @@ def test_history_lists_and_shows_local_publication(
             env=git_env(),
         )
     if recorded:
-        bookmark = _source.describe_bookmark(source, project.name, candidate.commit)
-        _source.ensure_bookmark(bookmark, candidate.pinned.commit)
-        candidate = replace(candidate, source_bookmark=bookmark)
-        _candidate.save_candidate(paths, project.name, candidate)
         record_publication(paths, project, candidate)
     _records.candidate_path(paths, project.name).unlink()
     monkeypatch.chdir(tmp_path)
@@ -812,6 +833,7 @@ def test_history_lists_and_shows_local_publication(
     assert (row[3] != '-') == recorded
     assert 'Next: pubanon show --project=demo latest' in output
 
+    monkeypatch.setenv('LC_ALL', 'C')
     assert _cli.main(['show', '--project', project.name, 'latest', '--verbose']) == 0
     output = re.sub(r': +', ': ', capsys.readouterr().out)
     assert f'Snapshot commit: {candidate.commit}\n' in output
@@ -902,7 +924,6 @@ def test_history_reports_unprotected_or_missing_original_source(
     source = make_repo(files={'README.md': 'public\n'})
     paths, project, candidate = prepare(tmp_path, source, monkeypatch)
     bookmark = _source.describe_bookmark(source, project.name, candidate.commit)
-    _source.ensure_bookmark(bookmark, candidate.pinned.commit)
     record_publication(paths, project, replace(candidate, source_bookmark=bookmark))
     monkeypatch.chdir(tmp_path)
     if missing_source:
@@ -948,3 +969,34 @@ def test_history_styles_labels_without_changing_copy(
     assert output.count(candidate.commit[:12]) == 1
     assert 'published' in output
     assert output.count('Next:') == 1
+
+
+@pytest.mark.parametrize('version', ['3.4.0', None], ids=['mixed', 'all-untagged'])
+def test_list_and_show_mark_withdrawn_publications(
+    published_line: Callable[..., PublishedLine],
+    capsys: pytest.CaptureFixture[str],
+    version: str | None,
+) -> None:
+    line = published_line('3.2.0', None, version)
+    kept, first, last = line.commits
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    capsys.readouterr()
+    assert _cli.main(['list', '--project', line.project.name, '--verbose']) == 0
+    assert re.search(r'Operation:\s+withdrawal', capsys.readouterr().out)
+    withdrawal = line.confirm_withdrawal(first, last)
+    _config.save_project(line.paths, replace(line.project, repo='another-repo'))
+    capsys.readouterr()
+    assert _cli.main(['list', '--project', line.project.name]) == 0
+    rows = [row.split() for row in capsys.readouterr().out.splitlines()]
+    for commit, state in [
+        (first, 'withdrawn'),
+        (last, 'withdrawn'),
+        (kept, 'published'),
+        (withdrawal.withdrawing, 'published'),
+    ]:
+        assert any(row[0] == commit[:12] and row[2] == state for row in rows if row)
+    for commit in (first, last):
+        assert _cli.main(['show', '--project', line.project.name, commit[:12]]) == 0
+        report = re.sub(r': +', ': ', capsys.readouterr().out)
+        assert report.startswith('Withdrawn snapshot\n')
+        assert f'Withdrawn by: {withdrawal.withdrawing[:12]}' in report

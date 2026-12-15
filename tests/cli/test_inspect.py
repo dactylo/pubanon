@@ -18,14 +18,44 @@ from pubanon._snapshots import (
     _history,
     _records,
     _reports,
+    _rewrite,
     _source,
+    _store,
     _verification,
 )
 from pubanon._terminal import escape
-from tests._cli import gh_calls, prepare, record_published_main
-from tests._git import git_env, remove_tree
+from tests._cli import PublishedLine, gh_calls, prepare, record_published_main
+from tests._git import git_bytes, git_env, remove_tree
 from tests._permissions import assert_private_mode
 from tests._setup import configure
+from tests.snapshots.test_rewrite import prepare as prepare_rewrite
+from tests.snapshots.test_verification import complete_replacement
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('argv', [['inspect'], ['show', 'prepared']])
+def test_incomplete_correction_requires_continuation_before_review(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    argv: list[str],
+) -> None:
+    paths, g, project, _, _ = prepare_rewrite(tmp_path, conflict=True)
+    configure(tmp_path, monkeypatch, project.source_path, project=project.name)
+    _rewrite.continue_rewrite(paths, g, project, env={})
+    progress = _records.load_rewrite(paths, project.name)
+    assert progress is not None
+    assert progress.replayed
+    assert progress.pause is not None
+    edited = _records.rewrite_directory(paths, project.name) / 'tree/base.txt'
+    edited.write_bytes(b'unfinished edit\n')
+
+    assert _cli.main([*argv, '--project', project.name]) == 1
+    error = capsys.readouterr().err
+    assert 'incomplete' in error
+    assert f'pubanon prepare --project={project.name} --continue' in error
+    assert 'discard' not in error
+    assert edited.read_bytes() == b'unfinished edit\n'
 
 
 @pytest.mark.parametrize(
@@ -170,7 +200,7 @@ def test_inspect_materializes_retained_candidate_after_configuration_drift(
     verbose = capsys.readouterr().out
     assert escape((inspection).as_posix()) in verbose
     assert (inspection / 'README.md').read_text() == 'public\n'
-    assert 'Directories from earlier snapshots\n' in verbose
+    assert 'Other review copies\n' in verbose
     assert escape((older).as_posix()) in verbose
     assert 'pubanon clean' in verbose
     assert verbose.rstrip().splitlines()[-1].startswith('Next:')
@@ -297,6 +327,68 @@ def test_inspect_published_refuses_modified_copy_until_refresh(
     assert_private_mode(inspection / 'README.md', 0o400)
     assert (older / 'notes').read_text() == 'keep\n'
     assert output.rstrip().endswith(f'Next: pubanon show --project=demo {candidate.commit[:12]}')
+
+
+@pytest.mark.parametrize('state', [_records.STATE_RETAINED, _records.STATE_UNKNOWN_OUTCOME])
+def test_inspect_missing_withdrawal_anchor_preserves_recovery(
+    published_line: Callable[..., PublishedLine], capsys: pytest.CaptureFixture[str], state: str
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    record = line.candidate()
+    project = line.project.name
+    if state == _records.STATE_UNKNOWN_OUTCOME:
+        bookmark = _source.describe_bookmark(line.project.source_path, project, record.commit)
+        _records.save_candidate(
+            line.paths, project, replace(record, state=state, source_bookmark=bookmark)
+        )
+    git_bytes(line.store, 'update-ref', '-d', _candidate.CANDIDATE_REF)
+    assert _cli.main(['inspect', '--project', project]) == 1
+    error = capsys.readouterr().err
+    assert 'saved snapshot commit could not be verified' in error
+    expected = (
+        f'pubanon publish --project={project} --resolve'
+        if state == _records.STATE_UNKNOWN_OUTCOME
+        else f'pubanon discard --project={project} && pubanon prepare --project={project} '
+        f'--withdraw-after v3.2.0 --source {record.pinned.commit} --version 3.5.0'
+    )
+    assert error.rstrip().endswith(f'Next: {expected}')
+
+
+@pytest.mark.parametrize('rewritten', [False, pytest.param(True, marks=pytest.mark.slow)])
+def test_inspect_refresh_preserves_selected_edits_when_candidate_ref_is_missing(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    rewritten: bool,
+) -> None:
+    if rewritten:
+        paths, _, project, record = complete_replacement(tmp_path)
+        configure(tmp_path, monkeypatch, project.source_path, project=project.name)
+        selector = ['--rewritten', record.commit]
+        inspection = _verification.inspect_rewritten(
+            paths,
+            project.name,
+            _verification.prove_objects(paths, project.name, record),
+            record.commit,
+        )
+    else:
+        source = make_repo(files={'README.md': 'public\n'})
+        paths, project, record = prepare(tmp_path, source, monkeypatch)
+        selector = []
+        inspection = _verification.materialize_inspect(
+            paths, project.name, _verification.prove_objects(paths, project.name, record)
+        )
+    edit = inspection / 'README.md'
+    _filesystem.chmod(edit, 0o600)
+    edit.write_text('keep this edit')
+    git_bytes(_store.store_path(paths, project.name), 'update-ref', '-d', _candidate.CANDIDATE_REF)
+    capsys.readouterr()
+
+    assert _cli.main(['inspect', '--project', project.name, *selector, '--refresh']) == 1
+    assert 'saved snapshot commit could not be verified' in capsys.readouterr().err
+    assert edit.read_text() == 'keep this edit'
 
 
 def test_inspect_refresh_reports_exact_location_before_removal(

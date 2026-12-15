@@ -4,7 +4,8 @@
 git_files = $(wildcard $(shell git -c core.quotePath=false ls-files --cached --others --exclude-standard -- $(1) ':(exclude,attr:private)'))
 MARKDOWN_FILES = $(call git_files,'*.md')
 PYTHON_FILES = $(call git_files,'*.py' '*.pyi')
-WORKFLOW_FILES := $(wildcard .github/workflows/*.yml docs/examples/*.yml)
+WORKFLOW_PATTERNS := .github/workflows/*.yml docs/examples/*.yml
+WORKFLOW_FILES = $(wildcard $(WORKFLOW_PATTERNS))
 PYTHON ?= python
 VENV_BIN := .venv/bin
 ifeq ($(OS),Windows_NT)
@@ -13,13 +14,13 @@ endif
 DEV_PYTHON := $(VENV_BIN)/python
 export PATH := $(abspath $(VENV_BIN)):$(PATH)
 export UV_SYSTEM_PYTHON := 0
-UV_VERSION := 0.13.6
+UV_VERSION := 0.13.10
 CI_PYTHON := 3.13
 CI_EXTRAS :=
 CI_BUILD_REQUIREMENTS = $(DEV_PYTHON) -c 'import tomllib; print("\n".join(tomllib.load(open("pyproject.toml", "rb"))["build-system"]["requires"]))'
 CI_COMPILE = uv pip compile pyproject.toml - $(CI_EXTRAS) --universal --python-version $(CI_PYTHON) --no-python-downloads --no-sources --no-build --generate-hashes --no-annotate --custom-compile-command 'make lock-update'
 
-.PHONY: all check env-check file-check format format-check install lock-check lock-update quality reinstall setup test type-check uv-check venv-check whitespace-check workflow-check
+.PHONY: all check env-check file-check file-name-check format format-check install lock-check lock-update quality reinstall setup test type-check uv-check venv-check whitespace-check workflow-check
 
 uv-check:
 	@test "$$(uv --version | cut -d ' ' -f 2)" = "$(UV_VERSION)" || \
@@ -41,13 +42,19 @@ env-check: venv-check
 		cmp -s pyproject.toml .venv/.pyproject.toml || \
 		{ echo 'Project setup is incomplete or outdated; run make setup.' >&2; exit 1; }
 
+# Check raw names before expanding file lists into shell commands.
+file-name-check:
+	@{ git ls-files -z --cached --others --exclude-standard -- '*.py' '*.pyi' '*.md' ':(exclude,attr:private)'; \
+		for file in $(WORKFLOW_PATTERNS); do \
+			if test -e "$$file" || test -L "$$file"; then printf '%s\0' "$$file"; fi; \
+		done; } | \
+		$(DEV_PYTHON) -c 'import re, sys; sys.exit(re.search(rb"[^\x00A-Za-z0-9._+/-]", sys.stdin.buffer.read()) is not None)' || \
+		{ echo 'Use only ASCII letters, digits, dot, underscore, hyphen, plus and slash in Python, Markdown and workflow paths.' >&2; exit 1; }
+
 # A tool given no files, or a folder, searches folders itself; stop before that can happen.
-file-check:
+file-check: file-name-check
 	@test -n "$(PYTHON_FILES)" && test -n "$(MARKDOWN_FILES)" || \
 		{ echo 'git listed no files to check; run make from a git checkout.' >&2; exit 1; }
-	@git ls-files -z --cached --others --exclude-standard -- '*.py' '*.pyi' '*.md' ':(exclude,attr:private)' | \
-		$(DEV_PYTHON) -c 'import re, sys; sys.exit(re.search(rb"[\s\x01-\x1f\x7f\"\\\[\]*?]", sys.stdin.buffer.read()) is not None)' || \
-		{ echo 'Rename Python and Markdown files whose names contain whitespace, control characters, quotes, backslashes, or glob characters.' >&2; exit 1; }
 
 install:
 	uv tool install .
@@ -90,7 +97,7 @@ test: env-check
 whitespace-check:
 	git diff --check "$$(git hash-object -t tree /dev/null)" -- . ':(exclude,attr:private)'
 
-workflow-check: env-check
+workflow-check: env-check file-name-check
 	$(VENV_BIN)/zizmor --offline --no-progress --quiet $(WORKFLOW_FILES)
 
 quality: format-check lock-check type-check whitespace-check workflow-check

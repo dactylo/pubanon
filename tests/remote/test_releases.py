@@ -8,6 +8,7 @@ from typing import Literal, Never
 import pytest
 
 from pubanon import _config, _gate
+from pubanon._cli import _arguments
 from pubanon._errors import ObservationTimeoutError, OperationCanceled, PubanonError
 from pubanon._remote import _host, _releases
 from pubanon._snapshots import _candidate, _records, _store
@@ -15,6 +16,7 @@ from pubanon._snapshots._source import PinnedSource
 from pubanon._terminal import escape
 from tests._git import git_text
 from tests._setup import make_global_config, make_paths, make_project_config
+from tests.snapshots.test_candidate import record_withdrawn_name
 
 _LINK = 'https://github.com/public-owner/public-repo/blob/v1.2.3/CHANGELOG.md'
 _NO_HEADING = 'warning: CHANGELOG.md has no heading for 1.2.3, so the notes only link to it.'
@@ -297,6 +299,33 @@ def _publish_changelog(
     git_text(store, 'update-ref', f'refs/tags/{_TAG}', host.commit)
 
 
+def _replaced_page_context(
+    page_context: tuple[_PageContext, Host], notes: str
+) -> tuple[_PageContext, Host]:
+    ctx, host = page_context
+    _publish_changelog((ctx.paths, ctx.global_config, ctx.project, host), data=_SECTIONED)
+    old = 'e' * 40
+    record = replace(
+        ctx.record,
+        commit=host.commit,
+        replaces=old,
+        replace_scope='one',
+        prestate_main=old,
+        prestate_tags={_TAG: old},
+        tip=host.commit,
+        poststate_tags={_TAG: host.commit},
+    )
+    host.page = _host.GitHubRelease(
+        _TAG,
+        'Version 1.2.3',
+        notes,
+        'https://example.invalid/release',
+        draft=True,
+        prerelease=False,
+    )
+    return replace(ctx, record=record), host
+
+
 def test_absence_exhausts_budget_and_preserves_recovery(release_context: _Context) -> None:
     paths, g, p, host = release_context
     request = _releases.ReleaseRequest(
@@ -336,6 +365,7 @@ def test_complete_conflicting_page_recommends_show_and_edit(release_context: _Co
     recovery = caught.value.recovery or ''
     assert f'release show {_TAG}' in recovery
     assert f'release edit {_TAG}' in recovery
+    assert '--refresh-notes' in recovery
     assert 'release create' not in recovery
     assert host.writes == []
 
@@ -436,7 +466,7 @@ def test_create_rechecks_absence_without_rewriting(release_context: _Context) ->
 
 
 def test_create_refuses_existing_page_and_edit_requires_page(release_context: _Context) -> None:
-    paths, g, p, host = release_context
+    host = release_context[3]
     with pytest.raises(PubanonError, match='does not exist'):
         _prepare(release_context, operation='edit')
     expected = _prepare(release_context)
@@ -444,8 +474,6 @@ def test_create_refuses_existing_page_and_edit_requires_page(release_context: _C
     matching = _prepare(release_context)
     assert matching.operation == 'existing'
     assert matching.previous == host.page
-    with pytest.raises(ValueError, match='no change to apply'):
-        _releases.apply_change(paths, g, p, matching)
     host.page = replace(host.page, title='Different', notes='Different', draft=True)
     with pytest.raises(PubanonError, match='different') as caught:
         _prepare(release_context)
@@ -454,6 +482,9 @@ def test_create_refuses_existing_page_and_edit_requires_page(release_context: _C
     assert 'draft' in (caught.value.fact or '')
     assert 'release show' in (caught.value.recovery or '')
     assert 'release edit' in (caught.value.recovery or '')
+    assert '--title' in (caught.value.recovery or '')
+    assert '--refresh-notes' in (caught.value.recovery or '')
+    assert 'GitHub' in (caught.value.recovery or '')
     assert host.writes == []
 
 
@@ -471,6 +502,13 @@ def test_creation_preview_names_the_notes_source_and_warns(
     out = capsys.readouterr().out
     assert 'create draft "v1.2.3" with a changelog link only' in out
     assert f'{_NO_HEADING}\n  line 1 mentions 1.2.3: ## Version 1.2.3\n' in out
+
+
+def test_creation_retry_keeps_option_like_title() -> None:
+    command = _releases.create_command('example', _TAG, title='--yes')
+    args = _arguments.build_parser().parse_args(shlex.split(command)[1:])
+    assert args.title == '--yes'
+    assert not args.yes
 
 
 def test_draft_creation_requests_a_draft_and_reads_it_back(release_context: _Context) -> None:
@@ -515,6 +553,28 @@ def test_edit_rechecks_previous_page(release_context: _Context) -> None:
     assert host.clock.waits == [0.5, 1.0]
     assert host.scans == 0
     assert len(host.writes) == 1
+
+
+def test_failed_replacement_lookup_keeps_notes_for_either_page_outcome(
+    page_context: tuple[_PageContext, Host], monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    ctx, _host_facts = _replaced_page_context(page_context, 'Old notes.')
+    notes_file = tmp_path / 'updated notes.md'
+    request = _releases.PageRequest(notes=b'New notes.', notes_file=notes_file)
+
+    def _fail(_dest: _host.Destination) -> tuple[_host.GitHubRelease, ...]:
+        raise PubanonError('lookup failed')
+
+    monkeypatch.setattr(_host, 'all_releases', _fail)
+    with pytest.raises(PubanonError) as caught:
+        _page_plan(replace(ctx, release_page=request))
+    recovery = caught.value.recovery or ''
+    assert '--no-release-page' in recovery
+    assert '--release-notes-file' in recovery
+    for operation in ('create', 'edit'):
+        command = f'pubanon release {operation} v1.2.3'
+        path = shlex.quote(str(notes_file))
+        assert f'{command} --notes-file {path} --project=example' in recovery
 
 
 def test_failed_scan_never_writes(
@@ -576,9 +636,17 @@ def test_page_existing_ignores_unused_defaults_and_matches_supplied_notes(
         == 'matches'
     )
     with pytest.raises(PubanonError) as caught:
-        _page_plan(replace(ctx, release_page=_releases.PageRequest(notes=b'different')))
+        _page_plan(
+            replace(
+                ctx,
+                release_page=_releases.PageRequest(
+                    notes=b'different', notes_file=ctx.paths.data_dir / 'new notes.md'
+                ),
+            )
+        )
     assert 'release show v1.2.3 --project=example' in caught.value.render()
-    assert 'release edit v1.2.3 --project=example' in caught.value.render()
+    assert 'release edit v1.2.3 --notes-file' in caught.value.render()
+    assert str(ctx.paths.data_dir / 'new notes.md') in shlex.split(caught.value.recovery or '')
     assert host.writes == []
 
 
@@ -597,166 +665,6 @@ def test_page_lookup_failure_has_skip_recovery(
     assert 'rerun with --no-release-page' in recovery
     assert 'pubanon release create v1.2.3 --project=example' in recovery
     assert 'pubanon publish' not in recovery
-
-
-@pytest.mark.parametrize(
-    'case',
-    [
-        (True, True, 'created', 'Release page: https://example.invalid/page (draft)', True),
-        (True, False, 'created', 'Release page: https://example.invalid/page', False),
-        (
-            True,
-            True,
-            'existing',
-            'Release page already exists: https://example.invalid/page (draft)',
-            True,
-        ),
-        (False, True, 'kept', 'Release page: https://example.invalid/page (draft)', False),
-        (False, False, 'kept', 'Release page: https://example.invalid/page', False),
-    ],
-)
-def test_page_outcome_marks_drafts_and_guides_only_draft_projects(
-    literal_release_context: _Context,
-    capsys: pytest.CaptureFixture[str],
-    case: tuple[bool, bool, Literal['created', 'existing', 'kept'], str, bool],
-) -> None:
-    drafts, draft, kind, line, guided = case
-    _paths, _g, p, _host_facts = literal_release_context
-    p = replace(p, release_page=_config.ReleasePageSettings(enabled=True, draft=drafts))
-
-    _releases.show_page_outcome(
-        p, _releases._PageOutcome(kind, 'https://example.invalid/page', draft=draft)
-    )
-
-    out = capsys.readouterr().out
-    guidance = (
-        'It appears when your release workflow publishes it after the package upload. If it is '
-        'still a draft after that workflow finishes, rerun the workflow or publish the page on '
-        'GitHub.'
-    )
-    assert f'{line}\n' in out
-    assert (guidance in out) is guided
-
-
-@pytest.mark.parametrize('enabled', [None, False])
-def test_create_defaults_render_published_page_without_notes_file(
-    release_context: _Context, enabled: bool | None
-) -> None:
-    paths, g, p, host = release_context
-    if enabled is False:
-        p = replace(p, release_page=_config.ReleasePageSettings(enabled=False))
-    missing = _releases.prepare_change(
-        paths, g, p, _releases.ReleaseRequest('create', _TAG, None, None)
-    )
-    assert missing.title == _TAG
-    assert missing.notes == b''
-    assert missing.origin == _releases._NotesOrigin('empty')
-    _publish_changelog(release_context)
-    present = _releases.prepare_change(
-        paths, g, p, _releases.ReleaseRequest('create', _TAG, None, None)
-    )
-    assert present.notes == (
-        b'See the [changelog](https://github.com/public-owner/public-repo/blob/'
-        b'v1.2.3/CHANGELOG.md).\n'
-    )
-    assert present.origin == _releases._NotesOrigin(
-        'link', 'CHANGELOG.md', '1.2.3', warning=_NO_HEADING
-    )
-    host.page = _host.GitHubRelease(
-        _TAG,
-        present.title,
-        present.notes.decode(),
-        'https://example.invalid/page',
-        draft=False,
-        prerelease=False,
-    )
-    assert (
-        _releases.prepare_change(
-            paths, g, p, _releases.ReleaseRequest('create', _TAG, None, None)
-        ).operation
-        == 'existing'
-    )
-    assert host.writes == []
-
-
-@pytest.mark.parametrize(
-    ('project', 'filename', 'title'),
-    [
-        ('line\nbreak', 'notes.md', 'Explicit title'),
-        ('demo', 'notes\nfile.md', 'Explicit title'),
-        ('demo', 'notes.md', 'Explicit\ttitle'),
-        ('my project', 'notes file.md', 'Explicit title'),
-    ],
-)
-def test_create_command_preserves_explicit_overrides(
-    tmp_path: Path, project: str, filename: str, title: str
-) -> None:
-    notes_file = tmp_path / filename
-    command = _releases.create_command(project, 'v1.2.3', title=title, notes_file=notes_file)
-    if project == 'my project':
-        assert shlex.split(command) == [
-            'pubanon',
-            'release',
-            'create',
-            'v1.2.3',
-            '--title',
-            title,
-            '--notes-file',
-            str(notes_file),
-            '--project=my project',
-        ]
-        return
-    assert command.startswith('Choose project ')
-    assert 'release create v1.2.3 --title ' + title.replace('\t', r'\x09') in command
-    displayed_path = str(notes_file).replace('\\', '\\\\').replace('\n', r'\x0a')
-    assert '--notes-file ' + displayed_path in command
-    assert '\n' not in command
-    assert '\t' not in command
-
-
-@pytest.mark.parametrize(
-    'args', [('release', 'show', 'v1.2.3'), ('repo', 'restore', '--to', 'local')]
-)
-def test_command_fallback_preserves_required_arguments(args: tuple[str, ...]) -> None:
-    command = _releases._command('line\nbreak', *args)
-    assert ' '.join(args) in command
-    assert 'line\\x0abreak' in command
-    assert '\n' not in command
-
-
-@pytest.mark.parametrize(
-    ('drafts', 'existing_draft', 'same'),
-    [(True, True, True), (True, False, True), (False, True, False), (False, False, True)],
-)
-def test_existing_page_matches_by_content_and_the_draft_setting(
-    page_context: tuple[_PageContext, Host],
-    *,
-    drafts: bool,
-    existing_draft: bool,
-    same: bool,
-) -> None:
-    ctx, host = page_context
-    project = replace(
-        ctx.project, release_page=_config.ReleasePageSettings(enabled=True, draft=drafts)
-    )
-    ctx = replace(ctx, project=project, release_page=_releases.PageRequest(notes=b'Notes\n'))
-    paths, g = ctx.paths, ctx.global_config
-    request = _releases.ReleaseRequest('create', _TAG, None, b'Notes\n')
-    change = _releases.prepare_change(paths, g, project, request)
-    host.page = replace(_matching(change), draft=existing_draft)
-
-    if same:
-        assert _page_plan(ctx).reason == 'matches'
-        assert _releases.prepare_change(paths, g, project, request).operation == 'existing'
-        assert not _releases.apply_change(paths, g, project, change).written
-    else:
-        with pytest.raises(PubanonError, match='different content or status'):
-            _page_plan(ctx)
-        with pytest.raises(PubanonError, match='different content or status'):
-            _releases.prepare_change(paths, g, project, request)
-        with pytest.raises(PubanonError, match='different content or status'):
-            _releases.apply_change(paths, g, project, change)
-    assert host.writes == []
 
 
 def test_page_plan_keeping_a_page_lists_no_waiting_drafts(
@@ -893,42 +801,6 @@ def test_planned_page_shows_hints_for_refused_notes_template(
     ) in capsys.readouterr().out
 
 
-def test_refresh_notes_cannot_take_notes(literal_release_context: _Context) -> None:
-    paths, g, p, _host_facts = literal_release_context
-    with pytest.raises(PubanonError, match='--refresh-notes'):
-        _releases.prepare_change(
-            paths, g, p, _releases.ReleaseRequest('edit', _TAG, None, b'x', refresh_notes=True)
-        )
-
-
-@pytest.mark.parametrize('title', [None, 'New title'])
-def test_refresh_notes_ignores_the_configured_creation_title(
-    release_context: _Context, title: str | None
-) -> None:
-    paths, g, p, host = release_context
-    _publish_changelog(release_context, data=_SECTIONED)
-    p = replace(p, release_page=_config.ReleasePageSettings(title='   '))
-    host.page = _host.GitHubRelease(
-        _TAG,
-        'Kept title',
-        'Old notes',
-        'https://example.invalid/page',
-        draft=True,
-        prerelease=False,
-    )
-
-    change = _releases.prepare_change(
-        paths, g, p, _releases.ReleaseRequest('edit', _TAG, title, None, refresh_notes=True)
-    )
-
-    assert change.title == (title or 'Kept title')
-    assert change.notes == (
-        f'### Added\n\n- A thing.\n\nSee the [changelog]({_LINK}) for all versions.\n'.encode()
-    )
-    assert change.previous == host.page
-    assert host.writes == []
-
-
 def test_refresh_notes_keeps_an_untitled_page_untitled(release_context: _Context) -> None:
     paths, g, p, host = release_context
     _publish_changelog(release_context, data=_SECTIONED)
@@ -947,7 +819,18 @@ def test_refresh_notes_keeps_an_untitled_page_untitled(release_context: _Context
 
 def test_refresh_notes_renders_the_changelog_at_the_tag(release_context: _Context) -> None:
     paths, g, p, host = release_context
+    empty_commit = host.commit
     _publish_changelog(release_context, data=_SECTIONED)
+    store = _store.candidate_store_path(paths, p.name)
+    later = git_text(
+        store,
+        'commit-tree',
+        f'{empty_commit}^{{tree}}',
+        '-p',
+        host.commit,
+        input_bytes=b'Later release\n',
+    )
+    git_text(store, 'update-ref', 'refs/heads/main', later)
     host.page = _host.GitHubRelease(
         _TAG,
         'Kept title',
@@ -974,14 +857,6 @@ def test_refresh_notes_renders_the_changelog_at_the_tag(release_context: _Contex
     )
     assert titled.title == 'New title'
     assert _releases.apply_change(paths, g, p, change).page.draft
-
-
-def test_rejects_invalid_utf8_metadata_after_publication_verification(
-    release_context: _Context,
-) -> None:
-    with pytest.raises(PubanonError):
-        _prepare(release_context, operation='create', title=None, notes=b'\xff')
-    assert release_context[3].writes == []
 
 
 def test_render_page_default_notes_include_the_section(release_context: _Context) -> None:
@@ -1197,6 +1072,328 @@ def test_render_page_without_link_never_reads_changelog(
     assert _releases._render_page(paths, literal, _TAG, host.commit).notes == b'{changelog_url}\n'
 
 
+def test_replacement_blocks_private_notes_before_updating_an_existing_page(
+    page_context: tuple[_PageContext, Host], tmp_path: Path
+) -> None:
+    ctx, host = _replaced_page_context(page_context, 'Old notes.\n')
+    request = _releases.PageRequest(notes=b'Private Person', notes_file=tmp_path / 'notes.md')
+
+    with pytest.raises(PubanonError, match='release content is blocked'):
+        _page_plan(replace(ctx, release_page=request))
+
+    assert host.writes == []
+
+
+def test_replacement_keeps_page_whose_notes_already_match(
+    page_context: tuple[_PageContext, Host],
+) -> None:
+    ctx, host = _replaced_page_context(page_context, '')
+    rendered = _releases._render_page(ctx.paths, ctx.project, _TAG, ctx.record.commit)
+    assert host.page is not None
+    host.page = replace(host.page, notes=rendered.notes.decode())
+
+    plan = _page_plan(ctx)
+    _releases.complete_publication_page(ctx.paths, ctx.global_config, ctx.project, plan)
+
+    assert plan.action == 'keep'
+    assert host.writes == []
+
+
+def test_self_publication_rules_are_reused(release_context: _Context) -> None:
+    paths, g, p, host = release_context
+    with pytest.raises(PubanonError, match='content'):
+        _prepare(release_context, notes=b'pubanon')
+    change = _prepare((paths, g, replace(p, self_publication=True), host), notes=b'pubanon')
+    assert change.notes == b'pubanon'
+
+
+def test_skipped_replacement_distinguishes_existing_and_missing_pages(
+    page_context: tuple[_PageContext, Host], capsys: pytest.CaptureFixture[str]
+) -> None:
+    ctx, host = _replaced_page_context(page_context, 'Old notes.')
+    plan = _page_plan(replace(ctx, release_page=_releases.PageRequest(skip=True)))
+    _releases.show_page_plan(plan, published=True)
+    output = capsys.readouterr().out
+    assert 'pubanon release edit v1.2.3 --refresh-notes --project=example' in output
+    assert 'pubanon release create v1.2.3 --project=example' in output
+    assert host.scans == 0
+
+
+@pytest.mark.parametrize('status', ['draft', 'prerelease'])
+def test_status_only_conflict_points_to_github(release_context: _Context, status: str) -> None:
+    host = release_context[-1]
+    host.page = replace(_matching(_prepare(release_context)), **{status: True})
+    with pytest.raises(PubanonError, match='different') as caught:
+        _prepare(release_context)
+    recovery = caught.value.recovery or ''
+    assert 'release show' in recovery
+    assert 'GitHub' in recovery
+    assert status in recovery
+    assert 'release edit' not in recovery
+
+
+@pytest.mark.parametrize('operation', ['create', 'edit'])
+@pytest.mark.parametrize('tag_present', [False, True])
+def test_prepare_change_refuses_withdrawn_tags_for_page_writes(
+    release_context: _Context, operation: Literal['create', 'edit'], *, tag_present: bool
+) -> None:
+    paths, _g, p, host = release_context
+    if not tag_present:
+        git_text(
+            _store.candidate_store_path(paths, p.name), 'update-ref', '-d', f'refs/tags/{_TAG}'
+        )
+    if operation == 'edit':
+        host.page = _listed(_TAG, draft=False)
+    record_withdrawn_name(paths, p, _TAG)
+
+    with pytest.raises(PubanonError) as error:
+        _prepare(release_context, operation=operation, title='New title')
+
+    assert str(error.value) == (
+        'v1.2.3 was withdrawn from public-owner/public-repo; '
+        'a withdrawn version cannot be published again'
+    )
+    assert host.writes == []
+
+
+@pytest.mark.parametrize('supplied', [None, b'Supplied notes.\n'])
+def test_replacement_updates_outdated_page_notes_after_one_confirmation(
+    supplied: bytes | None,
+    page_context: tuple[_PageContext, Host],
+    tmp_path: Path,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    ctx, host = _replaced_page_context(page_context, 'Old notes.\n')
+    if supplied is not None:
+        request = _releases.PageRequest(notes=supplied, notes_file=tmp_path / 'notes.md')
+        ctx = replace(ctx, release_page=request)
+
+    plan = _page_plan(ctx)
+    _releases.show_page_plan(plan)
+    preview = capsys.readouterr().out
+
+    assert plan.action == 'update'
+    assert plan.change is not None
+    assert (supplied or b'- A thing.').strip() in plan.change.notes
+    assert 'Current notes' in preview
+    assert 'Old notes.' in preview
+    assert 'New notes' in preview
+    outcome = _releases.complete_publication_page(ctx.paths, ctx.global_config, ctx.project, plan)
+    assert host.writes == [(_TAG, 'Version 1.2.3', plan.change.notes)]
+    assert host.page is not None
+    assert host.page.draft
+    assert outcome.kind == 'updated'
+
+
+@pytest.mark.parametrize('supplied', [False, True])
+def test_failed_notes_update_after_publication_names_the_edit_command(
+    supplied: bool, page_context: tuple[_PageContext, Host], tmp_path: Path
+) -> None:
+    ctx, host = _replaced_page_context(page_context, 'Old notes.\n')
+    notes_file = tmp_path / 'notes.md'
+    if supplied:
+        request = _releases.PageRequest(notes=b'Supplied notes.\n', notes_file=notes_file)
+        ctx = replace(ctx, release_page=request)
+    plan = _page_plan(ctx)
+    host.write_error = PubanonError('GitHub refused the edit')
+
+    with pytest.raises(PubanonError) as caught:
+        _releases.complete_publication_page(ctx.paths, ctx.global_config, ctx.project, plan)
+
+    assert 'notes may not have been updated' in str(caught.value)
+    assert 'The code was published' in (caught.value.fact or '')
+    option = f'--notes-file {shlex.quote(str(notes_file))}' if supplied else '--refresh-notes'
+    assert f'release edit v1.2.3 {option}' in (caught.value.recovery or '')
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        (True, True, 'created', 'Release page: https://example.invalid/page (draft)', True),
+        (True, False, 'created', 'Release page: https://example.invalid/page', False),
+        (
+            True,
+            True,
+            'existing',
+            'Release page already exists: https://example.invalid/page (draft)',
+            True,
+        ),
+        (False, True, 'kept', 'Release page: https://example.invalid/page (draft)', False),
+        (False, False, 'kept', 'Release page: https://example.invalid/page', False),
+    ],
+)
+def test_page_outcome_marks_drafts_and_guides_only_draft_projects(
+    literal_release_context: _Context,
+    capsys: pytest.CaptureFixture[str],
+    case: tuple[bool, bool, Literal['created', 'existing', 'kept'], str, bool],
+) -> None:
+    drafts, draft, kind, line, guided = case
+    _paths, _g, p, _host_facts = literal_release_context
+    p = replace(p, release_page=_config.ReleasePageSettings(enabled=True, draft=drafts))
+
+    _releases.show_page_outcome(
+        p, _releases._PageOutcome(kind, 'https://example.invalid/page', draft=draft)
+    )
+
+    out = capsys.readouterr().out
+    guidance = (
+        'It appears when your release workflow publishes it after the package upload. If it is '
+        'still a draft after that workflow finishes, rerun the workflow or publish the page on '
+        'GitHub.'
+    )
+    assert f'{line}\n' in out
+    assert (guidance in out) is guided
+
+
+@pytest.mark.parametrize('enabled', [None, False])
+def test_create_defaults_render_published_page_without_notes_file(
+    release_context: _Context, enabled: bool | None
+) -> None:
+    paths, g, p, host = release_context
+    if enabled is False:
+        p = replace(p, release_page=_config.ReleasePageSettings(enabled=False))
+    missing = _releases.prepare_change(
+        paths, g, p, _releases.ReleaseRequest('create', _TAG, None, None)
+    )
+    assert missing.title == _TAG
+    assert missing.notes == b''
+    assert missing.origin == _releases._NotesOrigin('empty')
+    _publish_changelog(release_context)
+    present = _releases.prepare_change(
+        paths, g, p, _releases.ReleaseRequest('create', _TAG, None, None)
+    )
+    assert present.notes == (
+        b'See the [changelog](https://github.com/public-owner/public-repo/blob/'
+        b'v1.2.3/CHANGELOG.md).\n'
+    )
+    assert present.origin == _releases._NotesOrigin(
+        'link', 'CHANGELOG.md', '1.2.3', warning=_NO_HEADING
+    )
+    host.page = _host.GitHubRelease(
+        _TAG,
+        present.title,
+        present.notes.decode(),
+        'https://example.invalid/page',
+        draft=False,
+        prerelease=False,
+    )
+    assert (
+        _releases.prepare_change(
+            paths, g, p, _releases.ReleaseRequest('create', _TAG, None, None)
+        ).operation
+        == 'existing'
+    )
+    assert host.writes == []
+
+
+@pytest.mark.parametrize(
+    ('project', 'filename', 'title'),
+    [
+        ('line\nbreak', 'notes.md', 'Explicit title'),
+        ('demo', 'notes\nfile.md', 'Explicit title'),
+        ('demo', 'notes.md', 'Explicit\ttitle'),
+        ('my project', 'notes file.md', 'Explicit title'),
+    ],
+)
+def test_create_command_preserves_explicit_overrides(
+    tmp_path: Path, project: str, filename: str, title: str
+) -> None:
+    notes_file = tmp_path / filename
+    command = _releases.create_command(project, 'v1.2.3', title=title, notes_file=notes_file)
+    if project == 'my project':
+        assert shlex.split(command) == [
+            'pubanon',
+            'release',
+            'create',
+            'v1.2.3',
+            '--title',
+            title,
+            '--notes-file',
+            str(notes_file),
+            '--project=my project',
+        ]
+        return
+    assert command.startswith('Choose project ')
+    assert 'release create v1.2.3 --title ' + title.replace('\t', r'\x09') in command
+    displayed_path = str(notes_file).replace('\\', '\\\\').replace('\n', r'\x0a')
+    assert '--notes-file ' + displayed_path in command
+    assert '\n' not in command
+    assert '\t' not in command
+
+
+@pytest.mark.parametrize(
+    'args', [('release', 'show', 'v1.2.3'), ('repo', 'restore', '--to', 'local')]
+)
+def test_command_fallback_preserves_required_arguments(args: tuple[str, ...]) -> None:
+    command = _releases._command('line\nbreak', *args)
+    assert ' '.join(args) in command
+    assert 'line\\x0abreak' in command
+    assert '\n' not in command
+
+
+@pytest.mark.parametrize(
+    ('drafts', 'existing_draft', 'same'),
+    [(True, True, True), (True, False, True), (False, True, False), (False, False, True)],
+)
+def test_existing_page_matches_by_content_and_the_draft_setting(
+    page_context: tuple[_PageContext, Host],
+    *,
+    drafts: bool,
+    existing_draft: bool,
+    same: bool,
+) -> None:
+    ctx, host = page_context
+    project = replace(
+        ctx.project, release_page=_config.ReleasePageSettings(enabled=True, draft=drafts)
+    )
+    ctx = replace(ctx, project=project, release_page=_releases.PageRequest(notes=b'Notes\n'))
+    paths, g = ctx.paths, ctx.global_config
+    request = _releases.ReleaseRequest('create', _TAG, None, b'Notes\n')
+    change = _releases.prepare_change(paths, g, project, request)
+    host.page = replace(_matching(change), draft=existing_draft)
+
+    if same:
+        assert _page_plan(ctx).reason == 'matches'
+        assert _releases.prepare_change(paths, g, project, request).operation == 'existing'
+        assert not _releases.apply_change(paths, g, project, change).written
+    else:
+        with pytest.raises(PubanonError, match='different content or status'):
+            _page_plan(ctx)
+        with pytest.raises(PubanonError, match='different content or status'):
+            _releases.prepare_change(paths, g, project, request)
+        with pytest.raises(PubanonError, match='different content or status'):
+            _releases.apply_change(paths, g, project, change)
+    assert host.writes == []
+
+
+@pytest.mark.parametrize('title', [None, 'New title'])
+def test_refresh_notes_ignores_the_configured_creation_title(
+    release_context: _Context, title: str | None
+) -> None:
+    paths, g, p, host = release_context
+    _publish_changelog(release_context, data=_SECTIONED)
+    p = replace(p, release_page=_config.ReleasePageSettings(title='   '))
+    host.page = _host.GitHubRelease(
+        _TAG,
+        'Kept title',
+        'Old notes',
+        'https://example.invalid/page',
+        draft=True,
+        prerelease=False,
+    )
+
+    change = _releases.prepare_change(
+        paths, g, p, _releases.ReleaseRequest('edit', _TAG, title, None, refresh_notes=True)
+    )
+
+    assert change.title == (title or 'Kept title')
+    assert change.notes == (
+        f'### Added\n\n- A thing.\n\nSee the [changelog]({_LINK}) for all versions.\n'.encode()
+    )
+    assert change.previous == host.page
+    assert host.writes == []
+
+
 @pytest.mark.parametrize(
     'boundary', ['local-tag', 'local-main', 'remote-tag', 'remote-mismatch', 'store']
 )
@@ -1253,9 +1450,9 @@ def test_requires_strict_tag(literal_release_context: _Context, tag: str) -> Non
 )
 def test_gates_complete_result(release_context: _Context, field_name: str) -> None:
     paths, g, p, host = release_context
-    operation: Literal['create', 'edit'] = 'create'
+    operation = 'create'
     title = None
-    notes: bytes | None = b'Public'
+    notes = b'Public'
     if field_name == 'retained-notes':
         host.page = _host.GitHubRelease(
             _TAG,
@@ -1282,6 +1479,15 @@ def test_gates_complete_result(release_context: _Context, field_name: str) -> No
     if field_name == 'retained-notes':
         assert 'line 2' in caught.value.render()
         assert 'Private Person' in caught.value.render()
+    assert host.writes == []
+
+
+@pytest.mark.parametrize('title', ['first\nsecond', 'first\rsecond'])
+def test_edit_refuses_multiline_titles(release_context: _Context, title: str) -> None:
+    host = release_context[-1]
+    host.page = _listed(_TAG, draft=False)
+    with pytest.raises(PubanonError, match='one nonempty line'):
+        _prepare(release_context, operation='edit', title=title, notes=None)
     assert host.writes == []
 
 
@@ -1340,14 +1546,6 @@ def test_confirmation_interval_changes_refuse_write(
     assert host.writes == []
 
 
-def test_self_publication_rules_are_reused(release_context: _Context) -> None:
-    paths, g, p, host = release_context
-    with pytest.raises(PubanonError, match='content'):
-        _prepare(release_context, notes=b'pubanon')
-    change = _prepare((paths, g, replace(p, self_publication=True), host), notes=b'pubanon')
-    assert change.notes == b'pubanon'
-
-
 @pytest.mark.parametrize(
     'outcome', ['missing', 'notes', 'status', 'tag', 'read-error', 'write-error', 'cancelled']
 )
@@ -1378,6 +1576,8 @@ def test_unknown_publication_requires_resolution(
     def _unknown(*_args: object) -> SimpleNamespace:
         return SimpleNamespace(state=_records.STATE_UNKNOWN_OUTCOME)
 
+    paths, _g, project, _host_facts = literal_release_context
+    record_withdrawn_name(paths, project, _TAG)
     monkeypatch.setattr(_records, 'load_candidate', _unknown)
     with pytest.raises(PubanonError, match='unknown') as caught:
         _prepare(literal_release_context)
@@ -1618,6 +1818,32 @@ def test_page_preview_names_a_draft_creation(
     out = capsys.readouterr().out
     assert ('create draft "Version 1.2.3"' if draft else 'create "Version 1.2.3"') in out
     assert ('create draft' in out) is draft
+
+
+@pytest.mark.parametrize(
+    ('draft', 'visibility', 'published', 'shown'),
+    [
+        (True, 'public', False, True),
+        (False, 'public', False, False),
+        (True, 'private', False, False),
+        (True, 'public', True, False),
+    ],
+)
+def test_page_preview_says_a_public_pass_releases_a_draft_without_waiting(
+    draft: bool, visibility: str, published: bool, shown: bool, capsys: pytest.CaptureFixture[str]
+) -> None:
+    destination = _host.Destination('github', 'owner', 'repo', 'url', 'account', visibility)
+    change = _releases.ReleaseChange(
+        'create', destination, _TAG, 'a' * 40, 'Version 1.2.3', b'', None, draft=draft
+    )
+
+    _releases.show_page_plan(
+        _releases.PagePlan('create', 'new', tag=_TAG, change=change), published=published
+    )
+
+    out = ' '.join(capsys.readouterr().out.split())
+    assert ('uploads the package and publishes this page without waiting' in out) is shown
+    assert ('"Require upload approval" in the guide' in out) is shown
 
 
 @pytest.mark.parametrize(

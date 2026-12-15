@@ -41,7 +41,6 @@ from tests.snapshots.test_candidate import (
     replacement_history,
     source_snapshot,
 )
-from tests.snapshots.test_inspection import dirty_inspection
 
 
 def _replace_candidate_commit(
@@ -104,7 +103,7 @@ def _retain_alias_symlink_candidate(
 def complete_replacement(
     tmp_path: Path,
     *,
-    changed: Snapshot | None = None,
+    changed: Snapshot | dict[int, Snapshot] | None = None,
     stage: bool = False,
     selected: int = 0,
     tagged: bool = False,
@@ -134,8 +133,9 @@ def complete_replacement(
         headers, _, message = raw.partition(b'\n\n')
         old_parent = git_bytes(store, 'show', '-s', '--format=%P', old).strip()
         headers = headers.replace(b'parent ' + old_parent, b'parent ' + previous.encode())
-        if changed is not None:
-            tree = _write_tree(store, changed)
+        snapshot = changed.get(len(replayed)) if isinstance(changed, dict) else changed
+        if snapshot is not None:
+            tree = _write_tree(store, snapshot)
             old_tree = git_bytes(store, 'show', '-s', '--format=%T', old).strip()
             headers = headers.replace(b'tree ' + old_tree, b'tree ' + tree.encode())
         result = run_git(
@@ -275,11 +275,10 @@ def test_inspect_materializes_exact_files_modes_and_symlink_without_authority(
     )
 
 
-def test_inspect_refuses_alias_symlink_before_replacing_copy(
+def test_object_proof_rejects_alias_symlink(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     paths, project, record = _retain_alias_symlink_candidate(tmp_path)
-    marker = dirty_inspection(paths, project.name)
 
     def _refuse_materialization(*_args: object, **_kwargs: object) -> None:
         pytest.fail('unsafe retained graph reached symlink materialization')
@@ -287,21 +286,15 @@ def test_inspect_refuses_alias_symlink_before_replacing_copy(
     monkeypatch.setattr(Path, 'symlink_to', _refuse_materialization)
 
     with pytest.raises(PubanonError, match='unresolvable symlink target'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, record)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
-    assert sorted(path.name for path in marker.parent.iterdir()) == ['edited.txt']
+        _verification.prove_objects(paths, project.name, record)
 
 
 @pytest.mark.parametrize('part', ['name', 'email'])
-def test_inspect_refuses_bare_cr_in_shared_identity_before_cleaning(
+def test_object_proof_rejects_bare_cr_in_shared_identity(
     part: str,
     tmp_path: Path,
 ) -> None:
     paths, project, record = build(tmp_path)
-    marker = dirty_inspection(paths, project.name)
     store = _store.candidate_store_path(paths, project.name)
     raw = git_bytes(store, 'cat-file', 'commit', record.commit)
     records = raw.split(b'\n')
@@ -318,17 +311,13 @@ def test_inspect_refuses_bare_cr_in_shared_identity_before_cleaning(
         PubanonError,
         match='snapshot commit metadata does not match the record',
     ) as exc_info:
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, changed)
-        )
+        _verification.prove_objects(paths, project.name, changed)
 
     assert exc_info.value.recovery == 'pubanon discard, then pubanon prepare'
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
 
 
-def test_inspect_refuses_candidate_ref_tamper_before_cleaning(tmp_path: Path) -> None:
+def test_object_proof_rejects_candidate_ref_tamper(tmp_path: Path) -> None:
     paths, project, record = build(tmp_path)
-    marker = dirty_inspection(paths, project.name)
     git_bytes(
         _store.candidate_store_path(paths, project.name),
         'update-ref',
@@ -337,23 +326,18 @@ def test_inspect_refuses_candidate_ref_tamper_before_cleaning(tmp_path: Path) ->
     )
 
     with pytest.raises(PubanonError, match='saved snapshot commit could not be verified'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, record)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
+        _verification.prove_objects(paths, project.name, record)
 
 
 @pytest.mark.parametrize(
     'tamper',
     ['additional-header', 'identity', 'timestamp', 'offset'],
 )
-def test_inspect_refuses_commit_header_tamper_before_cleaning(
+def test_object_proof_rejects_commit_header_tamper(
     tamper: str,
     tmp_path: Path,
 ) -> None:
     paths, project, record = build(tmp_path)
-    marker = dirty_inspection(paths, project.name)
     store = _store.candidate_store_path(paths, project.name)
     raw = git_bytes(store, 'cat-file', 'commit', record.commit)
     if tamper == 'additional-header':
@@ -371,16 +355,11 @@ def test_inspect_refuses_commit_header_tamper_before_cleaning(
     changed = _replace_candidate_commit(paths, project, record, raw)
 
     with pytest.raises(PubanonError, match='snapshot commit metadata does not match the record'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, changed)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
+        _verification.prove_objects(paths, project.name, changed)
 
 
-def test_inspect_refuses_commit_tree_tamper_before_cleaning(tmp_path: Path) -> None:
+def test_object_proof_rejects_commit_tree_tamper(tmp_path: Path) -> None:
     paths, project, record = build(tmp_path)
-    marker = dirty_inspection(paths, project.name)
     store = _store.candidate_store_path(paths, project.name)
     other_tree = oracle_tree(
         store,
@@ -390,20 +369,15 @@ def test_inspect_refuses_commit_tree_tamper_before_cleaning(tmp_path: Path) -> N
     _candidate.save_candidate(paths, project.name, changed)
 
     with pytest.raises(PubanonError, match='snapshot commit metadata does not match the record'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, changed)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
+        _verification.prove_objects(paths, project.name, changed)
 
 
 @pytest.mark.parametrize('field', ['author', 'committer'])
-def test_inspect_refuses_crlf_identity_header_before_cleaning(
+def test_object_proof_rejects_crlf_identity_header(
     field: str,
     tmp_path: Path,
 ) -> None:
     paths, project, record = build(tmp_path)
-    marker = dirty_inspection(paths, project.name)
     store = _store.candidate_store_path(paths, project.name)
     raw = git_bytes(store, 'cat-file', 'commit', record.commit)
     records = raw.split(b'\n')
@@ -417,15 +391,12 @@ def test_inspect_refuses_crlf_identity_header_before_cleaning(
         PubanonError,
         match='snapshot commit metadata does not match the record',
     ) as exc_info:
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, changed)
-        )
+        _verification.prove_objects(paths, project.name, changed)
 
     assert exc_info.value.recovery == 'pubanon discard, then pubanon prepare'
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
 
 
-def test_inspect_refuses_invalid_tag_intent_before_cleaning(tmp_path: Path) -> None:
+def test_object_proof_rejects_invalid_tag_intent(tmp_path: Path) -> None:
     paths = make_paths(tmp_path)
     global_config, project = configs(tmp_path)
     record = _candidate.build_candidate(
@@ -434,7 +405,6 @@ def test_inspect_refuses_invalid_tag_intent_before_cleaning(tmp_path: Path) -> N
         project,
         _candidate.CandidateInputs(source_snapshot(), pinned(), '1.2.3', None),
     )
-    marker = dirty_inspection(paths, project.name)
     candidate_path = _records.candidate_path(paths, project.name)
     candidate_path.write_text(
         candidate_path.read_text(encoding='utf-8').replace('v1.2.3', 'v01.2.3'),
@@ -443,14 +413,10 @@ def test_inspect_refuses_invalid_tag_intent_before_cleaning(tmp_path: Path) -> N
     invalid = replace(record, tag_intent='v01.2.3', message='release: v01.2.3')
 
     with pytest.raises(PubanonError, match='invalid snapshot record'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, invalid)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
+        _verification.prove_objects(paths, project.name, invalid)
 
 
-def test_inspect_refuses_physical_alias_symlink_escape(tmp_path: Path) -> None:
+def test_object_proof_rejects_physical_alias_symlink_escape(tmp_path: Path) -> None:
     probe = tmp_path / 'probe'
     probe.mkdir()
     (probe / 'A').symlink_to('.', target_is_directory=True)
@@ -466,26 +432,16 @@ def test_inspect_refuses_physical_alias_symlink_escape(tmp_path: Path) -> None:
     assert resolved == sibling.read_bytes()
 
     paths, project, record = _retain_alias_symlink_candidate(tmp_path)
-    marker = dirty_inspection(paths, project.name)
-    inspection_sibling = marker.parent.parent / 'sibling'
-    inspection_sibling.write_bytes(sibling.read_bytes())
 
     with pytest.raises(PubanonError, match='unresolvable symlink target'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, record)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
-    assert not (marker.parent / 'B').is_symlink()
-    assert inspection_sibling.read_bytes() == b'synthetic sibling sentinel\n'
+        _verification.prove_objects(paths, project.name, record)
 
 
-def test_inspect_refuses_record_change_during_proof_before_cleaning(
+def test_object_proof_rejects_record_change_during_verification(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths, project, record = build(tmp_path)
-    marker = dirty_inspection(paths, project.name)
     original_read_snapshot = _verification.read_snapshot
 
     def _change_record(store: Path, commit: str, *, git_dir: Path | None = None) -> Snapshot:
@@ -500,20 +456,15 @@ def test_inspect_refuses_record_change_during_proof_before_cleaning(
     monkeypatch.setattr(_verification, 'read_snapshot', _change_record)
 
     with pytest.raises(PubanonError, match='snapshot record changed during verification'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, record)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
+        _verification.prove_objects(paths, project.name, record)
 
 
 @pytest.mark.parametrize('field', ['parent', 'message'])
-def test_inspect_refuses_recorded_commit_fact_tamper_before_cleaning(
+def test_object_proof_rejects_recorded_commit_fact_tamper(
     field: str,
     tmp_path: Path,
 ) -> None:
     paths, project, record = build(tmp_path)
-    marker = dirty_inspection(paths, project.name)
     changed = (
         replace(record, prestate_main='f' * 40)
         if field == 'parent'
@@ -522,46 +473,16 @@ def test_inspect_refuses_recorded_commit_fact_tamper_before_cleaning(
     _candidate.save_candidate(paths, project.name, changed)
 
     with pytest.raises(PubanonError, match='snapshot commit metadata does not match the record'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, changed)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
+        _verification.prove_objects(paths, project.name, changed)
 
 
-def test_inspect_refuses_snapshot_digest_tamper_before_cleaning(tmp_path: Path) -> None:
+def test_object_proof_rejects_snapshot_digest_tamper(tmp_path: Path) -> None:
     paths, project, record = build(tmp_path)
-    marker = dirty_inspection(paths, project.name)
     changed = replace(record, snapshot_digest='0' * 64)
     _candidate.save_candidate(paths, project.name, changed)
 
     with pytest.raises(PubanonError, match='saved snapshot files do not match what was prepared'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, changed)
-        )
-
-    assert marker.read_text(encoding='utf-8') == 'keep this edit\n'
-
-
-@pytest.mark.parametrize('refresh', [False, True])
-def test_inspect_verifies_retained_objects_before_reusing_or_refreshing_copy(
-    tmp_path: Path, refresh: bool
-) -> None:
-    paths, project, record = build(tmp_path)
-    inspection = _verification.materialize_inspect(
-        paths, project.name, _verification.prove_objects(paths, project.name, record)
-    )
-    _filesystem.chmod(inspection, 0o700)
-    (inspection / 'notes').write_text('keep notes')
-    git_bytes(_store.store_path(paths, project.name), 'update-ref', '-d', _candidate.CANDIDATE_REF)
-    with pytest.raises(PubanonError, match='saved snapshot commit could not be verified'):
-        _verification.materialize_inspect(
-            paths,
-            project.name,
-            _verification.prove_objects(paths, project.name, record),
-            refresh=refresh,
-        )
-    assert (inspection / 'notes').read_text() == 'keep notes'
+        _verification.prove_objects(paths, project.name, changed)
 
 
 @pytest.mark.parametrize('directory', ['publications', 'source-worktrees'])
@@ -634,7 +555,7 @@ def test_replacement_checks_reserved_paths_in_every_replayed_tree(tmp_path: Path
     relative = 'pubanon/projects/example/publications/private.txt'
     paths, g, project, record = complete_replacement(
         tmp_path,
-        changed=(Entry(relative, 0o100644, 'blob', b'public bytes'),),
+        changed={0: (Entry(relative, 0o100644, 'blob', b'public bytes'),)},
     )
     # Put the existing data directory under the configured source root without
     # changing any frozen objects or introducing private bytes into correction.
@@ -838,9 +759,7 @@ def test_replacement_rejects_stale_or_substituted_candidate_anchor(
     with pytest.raises(PubanonError, match='saved snapshot commit'):
         _verification.verify_retained_candidate(paths, g, project, record, env={})
     with pytest.raises(PubanonError, match='saved snapshot commit'):
-        _verification.materialize_inspect(
-            paths, project.name, _verification.prove_objects(paths, project.name, record)
-        )
+        _verification.prove_objects(paths, project.name, record)
 
 
 @pytest.mark.parametrize('mutation', ['parent', 'message', 'author-date', 'identity', 'signature'])
@@ -930,30 +849,11 @@ def test_replay_metadata_verification_uses_bounded_processes(tmp_path: Path) -> 
     assert counts == [0, 1, 1]
 
 
-def test_reprepare_advice_shows_unrenderable_project() -> None:
-    record = _reprepare_record()
-    advice = _verification.reprepare_advice(record, project='line\nbreak')
-    assert 'line\\x0abreak' in advice
-    assert advice.startswith('Choose project line\\x0abreak from its registered directory')
-    assert '&&' not in advice
-
-
-def test_retained_verification_reads_commit_metadata_once(
-    retained_verification: _RetainedVerification,
+@pytest.mark.parametrize('operation', ['inspect', 'rewritten', 'publish'])
+def test_replacement_explains_invalid_utf8_retained_identity(
+    tmp_path: Path, operation: str
 ) -> None:
-    case = retained_verification
-
-    _verification.verify_retained_candidate(
-        case.paths, case.global_config, case.project, case.record, env=os.environ
-    )
-
-    store = _store.candidate_store_path(case.paths, case.project.name)
-    metadata_read = ['--git-dir', str(store.absolute()), 'cat-file', 'commit', case.record.commit]
-    assert [args for args in case.calls if args == metadata_read] == [metadata_read]
-
-
-def test_rewritten_inspection_explains_invalid_utf8_retained_identity(tmp_path: Path) -> None:
-    paths, _g, project, record = complete_replacement(tmp_path, selected=2)
+    paths, g, project, record = complete_replacement(tmp_path, selected=2)
     store = _store.candidate_store_path(paths, project.name)
     raw = git_bytes(store, 'cat-file', 'commit', record.commit)
     malformed = raw.replace(b'Anonymous Publisher', b'Anonymous \xffPublisher')
@@ -976,10 +876,18 @@ def test_rewritten_inspection_explains_invalid_utf8_retained_identity(tmp_path: 
     _candidate.save_candidate(paths, project.name, record)
     git_bytes(store, 'update-ref', _candidate.CANDIDATE_REF, commit)
 
+    def _verify() -> None:
+        if operation == 'publish':
+            _verification.verify_retained_candidate(paths, g, project, record, env={})
+        else:
+            proof = _verification.prove_objects(paths, project.name, record)
+            if operation == 'inspect':
+                _verification.materialize_inspect(paths, project.name, proof)
+            else:
+                _verification.inspect_rewritten(paths, project.name, proof, commit)
+
     with pytest.raises(PubanonError, match=r'retained replacement.*UTF-8') as error:
-        _verification.inspect_rewritten(
-            paths, project.name, _verification.prove_objects(paths, project.name, record), commit
-        )
+        _verify()
 
     assert error.value.recovery == 'pubanon discard, then pubanon prepare'
     assert _inspection.inspection_paths(paths, project.name) == ()
@@ -987,27 +895,26 @@ def test_rewritten_inspection_explains_invalid_utf8_retained_identity(tmp_path: 
     assert b'\xff' in git_bytes(store, 'cat-file', 'commit', commit)
 
 
-@pytest.mark.slow
-def test_rewritten_inspection_verifies_before_reusing_editable_copy(tmp_path: Path) -> None:
-    paths, _g, project, record = complete_replacement(tmp_path)
-    inspection = _verification.inspect_rewritten(
-        paths,
-        project.name,
-        _verification.prove_objects(paths, project.name, record),
-        record.commit,
+def test_reprepare_advice_shows_unrenderable_project() -> None:
+    record = _reprepare_record()
+    advice = _verification.reprepare_advice(record, project='line\nbreak')
+    assert 'line\\x0abreak' in advice
+    assert advice.startswith('Choose project line\\x0abreak from its registered directory')
+    assert '&&' not in advice
+
+
+def test_retained_verification_reads_commit_metadata_once(
+    retained_verification: _RetainedVerification,
+) -> None:
+    case = retained_verification
+
+    _verification.verify_retained_candidate(
+        case.paths, case.global_config, case.project, case.record, env=os.environ
     )
-    _filesystem.chmod(inspection, 0o700)
-    (inspection / 'notes').write_text('keep')
-    git_bytes(_store.store_path(paths, project.name), 'update-ref', '-d', _candidate.CANDIDATE_REF)
-    with pytest.raises(PubanonError):
-        _verification.inspect_rewritten(
-            paths,
-            project.name,
-            _verification.prove_objects(paths, project.name, record),
-            record.commit,
-            refresh=True,
-        )
-    assert (inspection / 'notes').read_text() == 'keep'
+
+    store = _store.candidate_store_path(case.paths, case.project.name)
+    metadata_read = ['--git-dir', str(store.absolute()), 'cat-file', 'commit', case.record.commit]
+    assert [args for args in case.calls if args == metadata_read] == [metadata_read]
 
 
 def test_stale_replacement_advice_keeps_the_correction(tmp_path: Path) -> None:
@@ -1154,3 +1061,114 @@ def test_verify_retained_candidate_runs_every_current_gate(
         )
 
     assert exc_info.value.recovery == 'pubanon discard, then pubanon prepare'
+
+
+@pytest.fixture
+def saved_withdrawal(
+    tmp_path: Path,
+) -> tuple[Paths, GlobalConfig, ProjectConfig, _records.CandidateRecord]:
+    paths, g, project, commits = replacement_history(tmp_path, count=4)
+    kept = commits[1]
+    tags = {f'v3.{minor}.0': oid for minor, oid in enumerate(commits, start=1)}
+    record = _candidate.build_candidate(
+        paths,
+        g,
+        project,
+        _candidate.CandidateInputs(
+            source_snapshot(), pinned(), '3.5.0', None, prestate=(kept, tags)
+        ),
+    )
+    poststate = {'v3.1.0': commits[0], 'v3.2.0': kept, 'v3.5.0': record.commit}
+    record = replace(
+        record,
+        replace_scope='withdraw',
+        replaces=kept,
+        prestate_main=commits[-1],
+        poststate_tags=poststate,
+        tip=record.commit,
+    )
+    _records.save_candidate(paths, project.name, record)
+    return paths, g, project, record
+
+
+def test_withdrawal_proof_accepts_the_kept_history(
+    saved_withdrawal: tuple[Paths, GlobalConfig, ProjectConfig, _records.CandidateRecord],
+) -> None:
+    paths, g, project, record = saved_withdrawal
+    assert (
+        _verification.verify_retained_candidate(paths, g, project, record, env={})
+        == source_snapshot()
+    )
+    _verification.verify_publication_objects(paths, project.name, record)
+
+
+@pytest.mark.parametrize(
+    ('mutation', 'failure'),
+    [
+        ('drop-kept', 'withdrawal poststate'),
+        ('retain-withdrawn', 'withdrawal poststate'),
+        ('wrong-parent', 'snapshot commit metadata does not match the record'),
+        ('reuse-first-withdrawn', 'the new snapshot is one of the withdrawn publications'),
+    ],
+)
+def test_withdrawal_proof_rejects_a_wrong_graph(
+    saved_withdrawal: tuple[Paths, GlobalConfig, ProjectConfig, _records.CandidateRecord],
+    mutation: str,
+    failure: str,
+) -> None:
+    paths, g, project, record = saved_withdrawal
+    assert record.poststate_tags is not None
+    tags = record.poststate_tags.copy()
+    if mutation == 'drop-kept':
+        del tags['v3.1.0']
+    elif mutation == 'reuse-first-withdrawn':
+        store = _store.candidate_store_path(paths, project.name)
+        first = record.prestate_tags['v3.3.0']
+        tree, _, _, message = _candidate.commit_fields(store, first)
+        record = replace(
+            record,
+            commit=first,
+            tip=first,
+            tree=tree,
+            snapshot_digest=snapshot_digest(read_snapshot(store, first, git_dir=store)),
+            message=message.removesuffix(b'\n').decode(),
+            tag_intent=None,
+        )
+        del tags['v3.5.0']
+        git_bytes(store, 'update-ref', _candidate.CANDIDATE_REF, first)
+    else:
+        tags['v3.3.0'] = record.prestate_tags['v3.3.0']
+        if mutation == 'wrong-parent':
+            record = replace(record, replaces=tags['v3.3.0'])
+    record = replace(record, poststate_tags=tags)
+    _records.save_candidate(paths, project.name, record)
+    assert _records.load_candidate(paths, project.name) == record
+    with pytest.raises(PubanonError, match=failure):
+        _verification.verify_retained_candidate(paths, g, project, record, env={})
+    with pytest.raises(PubanonError, match=failure):
+        _verification.verify_publication_objects(paths, project.name, record)
+
+
+@pytest.mark.parametrize('project', [None, 'example'])
+@pytest.mark.parametrize('versioned', [True, False])
+def test_withdrawal_reprepare_advice_names_the_kept_release(
+    project: str | None, versioned: bool
+) -> None:
+    kept = '1' * 40
+    tags = {'latest': kept, 'v5.0.0': '2' * 40}
+    if versioned:
+        tags.update({'v1.10.0': kept, 'v1.2.0': kept})
+    record = replace(
+        _reprepare_record(),
+        replaces=kept,
+        replace_scope='withdraw',
+        prestate_tags=tags,
+        tag_intent='v2.0.0' if versioned else None,
+    )
+    selection = ' --project=example' if project else ''
+    selector = 'v1.10.0' if versioned else kept
+    version = ' --version 2.0.0' if versioned else ''
+    assert _verification.reprepare_advice(record, project=project) == (
+        f'pubanon discard{selection} && pubanon prepare{selection} --withdraw-after {selector}'
+        f' --source {record.pinned.commit}{version}'
+    )

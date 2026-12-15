@@ -41,7 +41,7 @@ env:
   CI_IMPORT: pubanon
   UV_PYTHON_DOWNLOADS: never
   UV_SYSTEM_PYTHON: "0"
-  UV_VERSION: 0.13.6
+  UV_VERSION: 0.13.10
 
 defaults:
   run:
@@ -102,12 +102,12 @@ jobs:
             *) echo "Unsupported formatter architecture: $RUNNER_ARCH" >&2; exit 1 ;;
           esac
           mkdir -p "$RUNNER_TEMP/markdown-formatters"
-          curl --fail --show-error --silent --location --retry 3 \
+          curl --fail --show-error --silent --location --retry 6 --retry-delay 10 \
             "https://github.com/tamasfe/taplo/releases/download/$TAPLO_VERSION/taplo-linux-$architecture.gz" \
             --output "$RUNNER_TEMP/taplo.gz"
           printf '%s  %s\n' "$taplo_checksum" "$RUNNER_TEMP/taplo.gz" | sha256sum --check --status
           gzip -dc "$RUNNER_TEMP/taplo.gz" > "$RUNNER_TEMP/markdown-formatters/taplo"
-          curl --fail --show-error --silent --location --retry 3 \
+          curl --fail --show-error --silent --location --retry 6 --retry-delay 10 \
             "https://github.com/mvdan/sh/releases/download/v$SHFMT_VERSION/shfmt_v${SHFMT_VERSION}_linux_$shfmt_architecture" \
             --output "$RUNNER_TEMP/markdown-formatters/shfmt"
           printf '%s  %s\n' "$shfmt_checksum" "$RUNNER_TEMP/markdown-formatters/shfmt" | sha256sum --check --status
@@ -122,7 +122,8 @@ jobs:
 
   test:
     needs: quality
-    timeout-minutes: 60
+    # Leave room for several 15-minute test timeouts to reach pytest's failure summary.
+    timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
@@ -155,6 +156,42 @@ jobs:
           if [ "$CI_HOSTED" = true ]; then
             test "$CI_RUNNER_ENVIRONMENT" = github-hosted
           fi
+      - name: Report machine before tests
+        env:
+          CI_RUNNER_OS: ${{ runner.os }}
+        run: |
+          # Diagnostics only; the "|| true" keeps any failed command from failing the job.
+          {
+            if [ "$CI_RUNNER_OS" = macOS ]; then
+              printf 'Cores: %s\n' "$(sysctl -n hw.ncpu)"
+              printf 'Memory: %s bytes\n' "$(sysctl -n hw.memsize)"
+              printf 'CPU: %s\n' "$(sysctl -n machdep.cpu.brand_string)"
+              printf 'OS: macOS %s\n' "$(sw_vers -productVersion)"
+              vm_stat
+              ps -Ao pcpu,pmem,etime,comm -r | head -15
+              uptime
+            elif [ "$CI_RUNNER_OS" = Windows ]; then
+              powershell -NoProfile -Command '
+                $os = Get-CimInstance Win32_OperatingSystem
+                $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+                "Cores: $([Environment]::ProcessorCount)"
+                "Memory: $($os.TotalVisibleMemorySize) KiB; free: $($os.FreePhysicalMemory) KiB"
+                "CPU: $($cpu.Name); load: $($cpu.LoadPercentage)%"
+                "OS: $($os.Caption) $($os.Version)"
+                Get-Process | Sort-Object CPU -Descending |
+                  Select-Object -First 15 Name, Id, CPU, WorkingSet64 | Format-Table -AutoSize
+              '
+            else
+              printf 'Cores: %s\n' "$(nproc)"
+              grep -E 'MemTotal|MemAvailable|SwapFree' /proc/meminfo
+              grep -m1 'model name' /proc/cpuinfo
+              printf 'OS: %s\n' "$(uname -sr)"
+              ps -Ao pcpu,pmem,etime,comm --sort=-pcpu | head -15
+              uptime
+            fi
+            df -h .
+            printf 'Open files limit: %s; processes limit: %s\n' "$(ulimit -n)" "$(ulimit -u)"
+          } || true
       - name: Check out repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -202,7 +239,45 @@ jobs:
           if [ "$CI_QUICK_TESTS" = true ]; then
             selection=(-m 'not slow')
           fi
-          python -m pytest -q -n auto --dist worksteal --durations=15 "${selection[@]}"
+          # -vv outweighs the configured -q, so each test's result is logged as it finishes.
+          python -m pytest -vv -n auto --dist worksteal --durations=15 "${selection[@]}"
+      - name: Report machine after tests
+        if: always()
+        env:
+          CI_RUNNER_OS: ${{ runner.os }}
+        run: |
+          # Diagnostics only; the "|| true" keeps any failed command from failing the job.
+          {
+            if [ "$CI_RUNNER_OS" = macOS ]; then
+              printf 'Cores: %s\n' "$(sysctl -n hw.ncpu)"
+              printf 'Memory: %s bytes\n' "$(sysctl -n hw.memsize)"
+              printf 'CPU: %s\n' "$(sysctl -n machdep.cpu.brand_string)"
+              printf 'OS: macOS %s\n' "$(sw_vers -productVersion)"
+              vm_stat
+              ps -Ao pcpu,pmem,etime,comm -r | head -15
+              uptime
+            elif [ "$CI_RUNNER_OS" = Windows ]; then
+              powershell -NoProfile -Command '
+                $os = Get-CimInstance Win32_OperatingSystem
+                $cpu = Get-CimInstance Win32_Processor | Select-Object -First 1
+                "Cores: $([Environment]::ProcessorCount)"
+                "Memory: $($os.TotalVisibleMemorySize) KiB; free: $($os.FreePhysicalMemory) KiB"
+                "CPU: $($cpu.Name); load: $($cpu.LoadPercentage)%"
+                "OS: $($os.Caption) $($os.Version)"
+                Get-Process | Sort-Object CPU -Descending |
+                  Select-Object -First 15 Name, Id, CPU, WorkingSet64 | Format-Table -AutoSize
+              '
+            else
+              printf 'Cores: %s\n' "$(nproc)"
+              grep -E 'MemTotal|MemAvailable|SwapFree' /proc/meminfo
+              grep -m1 'model name' /proc/cpuinfo
+              printf 'OS: %s\n' "$(uname -sr)"
+              ps -Ao pcpu,pmem,etime,comm --sort=-pcpu | head -15
+              uptime
+            fi
+            df -h .
+            printf 'Open files limit: %s; processes limit: %s\n' "$(ulimit -n)" "$(ulimit -u)"
+          } || true
 
   package:
     needs: [quality, test]

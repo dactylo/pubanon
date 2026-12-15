@@ -50,6 +50,7 @@ _REPOSITORY_SETTINGS_QUERY = (
     'pull_requests: .has_pull_requests, discussions: .has_discussions}'
 )
 _REVEAL_COMMAND = 'pubanon repo reveal'
+_RULE_PAGE_SIZE = 100
 _RUN_PAGE_SIZE = 100
 _SERVER_ERROR_PATTERN = re.compile(rb'\bHTTP 50[0234]\b')
 _SERVER_ERROR_PAUSES = (2, 4)
@@ -72,7 +73,7 @@ class ActionsJob(NamedTuple):
         run: Positive identifier of the job's run.
         attempt: Positive attempt number that created the job.
         name: Host-provided job name, requiring escaping for display.
-        runner_id: Positive runner identifier, or None when the job never
+        runner_id: Positive runner identifier, or `None` when the job never
             started.
         runner: Runner name, group, and labels, newline-joined, checked for
             terms for every job.
@@ -99,7 +100,7 @@ class ActionsRun(NamedTuple):
         attempt: Positive current attempt number.
         status: Current execution status.
         workflow: Host-provided workflow name, or the workflow path when the
-            name is null; requires escaping for display.
+            name is `null`; requires escaping for display.
         event: Host-provided triggering event, requiring escaping.
         commit: Full commit ID the run tested.
         created_at: Creation time as `YYYY-MM-DDTHH:MM:SSZ`.
@@ -119,16 +120,18 @@ class ActionsRun(NamedTuple):
 
 
 class CheckVerdict(NamedTuple):
-    """Classify one required GitHub check.
+    """Classify a required name against check runs or workflow jobs.
 
     Attributes:
-        name: Required check name supplied by project policy.
-        state: `missing` when no run exists, `ambiguous` when the response
-            cannot cover all runs, `pending` before all runs complete,
-            `success` when all runs succeed, or `unacceptable` when any
-            completed run has another conclusion.
-        detail: Empty for a missing run; otherwise the run count, current
-            status, or completed conclusion.
+        name: Exact check or job name required by project policy.
+        state: For check runs, `missing` means none matched and `ambiguous`
+            means the listing was incomplete. For a completed workflow attempt,
+            duplicate job names are `ambiguous` and a missing required job is
+            `unacceptable`. Unfinished work is `pending`. All matching checks
+            or the single required job must succeed for `success`. A different
+            completed conclusion is `unacceptable`.
+        detail: Status, conclusion, count, or `not run` for a missing job.
+            Empty for a missing check run.
     """
 
     name: str
@@ -202,7 +205,7 @@ class GitHubRelease:
         identifier: GitHub's numeric release identifier.
         immutable: Whether GitHub has made the page immutable.
         created_at: Creation time as GitHub's UTC timestamp.
-        published_at: Publication time, or None for a draft.
+        published_at: Publication time, or `None` for a draft.
     """
 
     tag: str
@@ -227,6 +230,13 @@ class ImmutableReleases(NamedTuple):
 
     enabled: bool
     enforced_by_owner: bool
+
+
+@dataclass(frozen=True)
+class _RepositoryRules:
+    """Hold blocking rules in listing order, followed by classic branch protection."""
+
+    findings: tuple[str, ...]
 
 
 class RemoteRefs(NamedTuple):
@@ -321,6 +331,15 @@ class WorkflowRun(NamedTuple):
     conclusion: str | None
     title: str
     url: str
+
+
+def _branch_rule_finding(entry: dict[str, object]) -> str:
+    """Describe one rule that applies to main."""
+    kind = entry.get('type')
+    ruleset = entry.get('ruleset_id')
+    if not isinstance(kind, str) or not kind or type(ruleset) is not int or ruleset <= 0:
+        raise PubanonError('invalid branch rule entry')
+    return f'main rule {escape(kind)} (ruleset {ruleset})'
 
 
 def _destination_recovery(fact: str, actual: str, project_file: Path | None) -> str:
@@ -473,7 +492,7 @@ def _ls_remote_output(
 
 
 def _object_field(mapping: Mapping[str, object], key: str, label: str) -> dict[str, object] | None:
-    """Return a nested JSON object that may be null or absent."""
+    """Return a nested JSON object that may be `null` or absent."""
     value = mapping.get(key)
     if value is None:
         return None
@@ -565,7 +584,7 @@ def _remote_refs(output: bytes) -> RemoteRefs:
     lines = _parse_ref_lines(output)
     if not lines:
         return RemoteRefs(None, {})
-    main: str | None = None
+    main = None
     branches: dict[str, str] = {}
     tags: dict[str, str] = {}
     for line in lines:
@@ -587,13 +606,33 @@ def _remote_refs(output: bytes) -> RemoteRefs:
     return RemoteRefs(main, tags, tuple(sorted(branches.items())))
 
 
+def _ruleset_finding(entry: dict[str, object]) -> str | None:
+    """Describe each active ruleset whose target is outside the branch rules listing."""
+    enforcement = entry.get('enforcement')
+    target = entry.get('target')
+    name = entry.get('name')
+    identifier = entry.get('id')
+    if (
+        enforcement not in ('disabled', 'evaluate', 'active')
+        or not isinstance(target, str)
+        or not isinstance(name, str)
+        or not name
+        or type(identifier) is not int
+        or identifier <= 0
+    ):
+        raise PubanonError('invalid ruleset entry')
+    if enforcement == 'active' and target != 'branch':
+        return f'active {escape(target)} ruleset {escape(name)} (ID {identifier})'
+    return None
+
+
 def _setting_value(value: str | bool) -> str:
     """Render one repository setting for comparison."""
     return str(value).lower() if isinstance(value, bool) else value
 
 
 def _text_fields(mapping: Mapping[str, object], keys: Sequence[str], label: str) -> list[str]:
-    """Return the present string values of fields that may be null."""
+    """Return the present string values of fields that may be `null`."""
     values: list[str] = []
     for key in keys:
         value = mapping.get(key)
@@ -750,12 +789,25 @@ def _check_runs_payload(output: bytes) -> tuple[int, list[_CheckRun]]:
     return total_count, runs
 
 
-def _json_object(output: bytes, label: str) -> dict[str, object]:
-    """Decode one GitHub JSON object while rejecting duplicate keys."""
+def _decode_json(output: bytes, label: str) -> object:
+    """Decode a GitHub response while rejecting duplicate object keys."""
     try:
-        parsed: object = json.loads(output, object_pairs_hook=_unique_object)
+        return json.loads(output, object_pairs_hook=_unique_object)
     except (UnicodeDecodeError, ValueError) as exc:
         raise PubanonError(f'invalid {label} response') from exc
+
+
+def _json_list(output: bytes, label: str) -> list[object]:
+    """Read a GitHub JSON array."""
+    parsed = _decode_json(output, label)
+    if not isinstance(parsed, list):
+        raise PubanonError(f'invalid {label} response')
+    return cast('list[object]', parsed)
+
+
+def _json_object(output: bytes, label: str) -> dict[str, object]:
+    """Read a GitHub JSON object."""
+    parsed = _decode_json(output, label)
     if not isinstance(parsed, dict):
         raise PubanonError(f'invalid {label} response')
     return cast('dict[str, object]', parsed)
@@ -774,7 +826,7 @@ def _actions_page(output: bytes, collection: str, label: str) -> tuple[int, list
 def _all_pages(path: str, collection: str, label: str, *, command: str) -> list[object]:
     """Read every page of one Actions listing whose total must not change."""
     entries: list[object] = []
-    expected_total: int | None = None
+    expected_total = None
     page = 1
     while True:
         output = _gh(['api', f'{path}per_page={_RUN_PAGE_SIZE}&page={page}'], read=True)
@@ -815,6 +867,8 @@ def _disclosure_page(
         entry = cast('dict[object, object]', raw_entry)
         entry_id = entry.get('id')
         name = entry.get('name')
+        if collection_key == 'workflow_runs' and name is None and 'name' in entry:
+            name = entry.get('path')
         if type(entry_id) is not int or not isinstance(name, str):
             raise PubanonError('invalid disclosure response')
         entries.append((entry_id, name))
@@ -908,7 +962,7 @@ def _disclosure_pass(
 ) -> dict[int, str]:
     """Read one complete paginated disclosure inventory."""
     entries: dict[int, str] = {}
-    expected_total: int | None = None
+    expected_total = None
     page = 1
     label = 'workflow runs' if resource == 'runs' else 'artifacts'
     target = f'{escape(owner)}/{escape(repo)}'
@@ -956,17 +1010,6 @@ def _disclosure_entries(
     return tuple(_DisclosureEntry(entry_id, name) for entry_id, name in sorted(first.items()))
 
 
-def _release_page(output: bytes) -> tuple[GitHubRelease, ...]:
-    """Parse one successful GitHub release-list response."""
-    try:
-        parsed = json.loads(output, object_pairs_hook=_unique_object)
-    except (UnicodeDecodeError, ValueError) as exc:
-        raise PubanonError('invalid release response') from exc
-    if not isinstance(parsed, list):
-        raise PubanonError('invalid release response')
-    return tuple(_release_entry(raw) for raw in cast('list[object]', parsed))
-
-
 def _read_release_page(
     dest: Destination, *, page: int, per_page: int, deadline: float | None = None
 ) -> tuple[GitHubRelease, ...]:
@@ -984,7 +1027,7 @@ def _read_release_page(
         timeout=timeout,
         read=True,
     )
-    return _release_page(output)
+    return tuple(_release_entry(raw) for raw in _json_list(output, 'release'))
 
 
 def _release_pages(
@@ -1005,6 +1048,63 @@ def _release_pages(
 def _repository_not_found(stdout: bytes, stderr: bytes) -> bool:
     """Recognize GitHub's missing-or-inaccessible repository response."""
     return _http_status(stdout, stderr) == HTTPStatus.NOT_FOUND
+
+
+def _requested_release(output: bytes, release_id: int) -> GitHubRelease:
+    """Validate the release page and its identity."""
+    release = _release_entry(_json_object(output, 'release'))
+    if release.identifier != release_id:
+        raise PubanonError('invalid release response')
+    return release
+
+
+def _rules_response(path: str) -> bytes | None:
+    """Read one rules endpoint, recognizing GitHub's two absence responses."""
+    returncode, stdout, stderr = _gh(['api', path], read=True, check=False)
+    if returncode == 0:
+        return stdout
+    status = _http_status(stdout, stderr)
+    try:
+        message = _json_object(stdout, 'HTTP error').get('message')
+    except PubanonError:
+        message = None
+    if (
+        status == HTTPStatus.FORBIDDEN
+        and message
+        == 'Upgrade to GitHub Pro or make this repository public to enable this feature.'
+    ) or (status == HTTPStatus.NOT_FOUND and message == 'Branch not protected'):
+        return None
+    raise _gh_error(returncode, stdout, stderr)
+
+
+def _classic_protection(repo: str) -> bool:
+    """Check whether GitHub returned the classic protection resource for main."""
+    protection = _rules_response(f'{repo}/branches/main/protection')
+    if protection is None:
+        return False
+    resource = _json_object(protection, 'branch protection')
+    if not isinstance(resource.get('url'), str):
+        raise PubanonError('invalid branch protection response')
+    return True
+
+
+def _rule_entries(path: str, label: str) -> Iterator[dict[str, object]]:
+    """Yield validated objects from every page of a repository rules listing."""
+    page = 1
+    while True:
+        output = _rules_response(f'{path}per_page={_RULE_PAGE_SIZE}&page={page}')
+        if output is None:
+            return
+        entries = _json_list(output, label)
+        if len(entries) > _RULE_PAGE_SIZE:
+            raise PubanonError(f'invalid {label} page size')
+        for entry in entries:
+            if not isinstance(entry, dict):
+                raise PubanonError(f'invalid {label} entry')
+            yield cast('dict[str, object]', entry)
+        if len(entries) < _RULE_PAGE_SIZE:
+            return
+        page += 1
 
 
 def _workflow_job(raw: object, run_id: int, attempt: int) -> WorkflowJob:
@@ -1416,6 +1516,26 @@ def create_repository_variable(coordinates: tuple[str, str], name: str, value: s
     )
 
 
+def delete_release(dest: Destination, release_id: int) -> bool:
+    """Delete one release page by identifier with a single request.
+
+    Returns:
+        `True` on success or `False` when GitHub answers HTTP 404.
+
+    Raises:
+        PubanonError: The deletion request fails otherwise.
+    """
+    returncode, stdout, stderr = _gh(
+        ['api', '-X', 'DELETE', f'repos/{dest.owner}/{dest.repo}/releases/{release_id}'],
+        check=False,
+    )
+    if returncode == 0:
+        return True
+    if _http_status(stdout, stderr) == HTTPStatus.NOT_FOUND:
+        return False
+    raise _gh_error(returncode, stdout, stderr)
+
+
 def delete_repository(owner: str, repo: str) -> None:
     """Delete one repository with classified authorization failures.
 
@@ -1636,10 +1756,10 @@ def fetch(dest: Destination, cwd: Path, refspecs: Iterable[str]) -> GitResult:
 
 
 def immutable_releases(owner: str, repo: str) -> ImmutableReleases:
-    """Read a repository's immutable-release setting.
+    """Read the immutable release setting for a repository.
 
-    GitHub documents 404 for a disabled setting but answered 200 with `enabled:
-    false` in testing; both mean off.
+    HTTP 404 and HTTP 200 with `enabled` set to `false` both mean off.
+    Only the latter can indicate that the owner enforces the setting.
 
     Args:
         owner: Configured repository owner.
@@ -1751,9 +1871,9 @@ def list_run_jobs(
         coordinates: Verified repository owner and name.
         run_id: Validated positive run identifier.
         attempt: Validated positive attempt number.
-        remaining: Shared budget callback, called once before each request,
-            returning remaining seconds or `None` for no deadline. Its errors
-            propagate.
+        remaining: Called once per page to get the remaining seconds, or `None`
+            for no deadline. Read retries share the page budget.
+            Callback errors propagate.
 
     Returns:
         Jobs in host order, including duplicate names for verdict evaluation.
@@ -1765,7 +1885,7 @@ def list_run_jobs(
     """
     owner, repo = coordinates
     jobs: list[WorkflowJob] = []
-    expected_total: int | None = None
+    expected_total = None
     page = 1
     while True:
         output = _gh(
@@ -1809,12 +1929,13 @@ def list_workflow_runs(
         workflow: Configured workflow filename under `.github/workflows/`.
         commit: Exact commit the runs must test.
         event: Required trigger event.
-        remaining: Shared budget callback, called once before each request,
-            returning remaining seconds or `None` for no deadline. Its errors
-            propagate.
+        remaining: Called once per page to get the remaining seconds, or `None`
+            for no deadline. Read retries share the page budget.
+            Callback errors propagate.
 
     Returns:
-        Validated matching runs in host order, or an empty tuple for HTTP 404.
+        Matching runs in host order. A first-page HTTP 404 gives an empty
+        tuple. A later 404 conflicts with the previous total.
 
     Raises:
         RunListingChangedError: Counts, duplicate IDs, or short pages show a
@@ -1824,7 +1945,7 @@ def list_workflow_runs(
     """
     runs: list[WorkflowRun] = []
     seen: set[int] = set()
-    expected_total: int | None = None
+    expected_total = None
     page = 1
     while True:
         total, entries = _read_workflow_runs_page(
@@ -2011,55 +2132,7 @@ def read_release_by_id(dest: Destination, release_id: int) -> GitHubRelease:
         PubanonError: The read fails or returns another page.
     """
     output = _gh(['api', f'repos/{dest.owner}/{dest.repo}/releases/{release_id}'], read=True)
-    release = _release_entry(_json_object(output, 'release'))
-    if release.identifier != release_id:
-        raise PubanonError('invalid release response')
-    return release
-
-
-def read_remote_refs(dest: Destination, *, timeout: float | None = None) -> RemoteRefs:
-    """Read destination references without creating an advisory store.
-
-    Args:
-        dest: Verified destination carrying the derived transport URL.
-        timeout: Optional maximum transport-read duration in seconds.
-
-    Returns:
-        The optional main tip, direct tags, and sorted non-main branches.
-
-    Raises:
-        PubanonError: Transport or reference parsing fails.
-        ObservationTimeoutError: The supplied transport timeout expires.
-    """
-    return _remote_refs(_ls_remote_output(dest, timeout=timeout))
-
-
-def read_workflow_run(
-    coordinates: tuple[str, str],
-    run_id: int,
-    *,
-    timeout: float | None = None,
-) -> WorkflowRun:
-    """Read a run through its verified repository and confirm its identity.
-
-    Args:
-        coordinates: Verified repository owner and name.
-        run_id: Validated positive identifier from a host response.
-        timeout: Request deadline in seconds, or `None` for no deadline.
-
-    Raises:
-        PubanonError: The read failed or the returned fields or identity are
-            invalid.
-        ObservationTimeoutError: The host request expired.
-    """
-    owner, repo = coordinates
-    output = _gh(
-        ['api', f'repos/{owner}/{repo}/actions/runs/{run_id}'], timeout=timeout, read=True
-    )
-    run = _workflow_run(_json_object(output, 'workflow run'))
-    if run.identifier != run_id:
-        raise PubanonError('invalid workflow run response')
-    return run
+    return _requested_release(output, release_id)
 
 
 def recent_workflow_runs(
@@ -2116,6 +2189,222 @@ def refuse_unexpected_branches(refs: RemoteRefs) -> None:
             actual=escape(remote_refs_text(refs)),
             recovery='remove every destination branch except main, then rerun',
         )
+
+
+def repository_rules(dest: Destination) -> _RepositoryRules:
+    """List rules that could refuse changes to main or the withdrawn tags.
+
+    Raises:
+        PubanonError: A rules check fails or GitHub returns an invalid listing.
+    """
+    repo = f'repos/{dest.owner}/{dest.repo}'
+    try:
+        findings = [
+            finding
+            for entry in _rule_entries(f'{repo}/rulesets?includes_parents=true&', 'ruleset')
+            if (finding := _ruleset_finding(entry)) is not None
+        ]
+        findings.extend(
+            _branch_rule_finding(entry)
+            for entry in _rule_entries(f'{repo}/rules/branches/main?', 'branch rule')
+        )
+        if _classic_protection(repo):
+            findings.append('classic branch protection on main')
+    except PubanonError as exc:
+        fact = f'{exc}\n{exc.fact}' if exc.fact else str(exc)
+        raise PubanonError('could not read the repository rules', fact=fact) from exc
+    return _RepositoryRules(tuple(findings))
+
+
+def repository_url(owner: str, repo: str) -> str:
+    """Format the Git transport URL for validated repository coordinates.
+
+    Args:
+        owner: Repository owner already validated by the caller.
+        repo: Main or staging repository name already validated by the caller.
+    """
+    return _URL_TEMPLATE.format(owner=owner, repo=repo)
+
+
+def repository_visible(owner: str, repo: str) -> bool:
+    """Report whether a repository is visible to this GitHub request.
+
+    Args:
+        owner: GitHub repository owner.
+        repo: GitHub repository name.
+
+    Returns:
+        `True` for a successful read and `False` for a classified HTTP 404.
+
+    Raises:
+        PubanonError: The response is invalid or the result is neither success
+            nor a classified HTTP 404.
+    """
+    returncode, stdout, stderr = _gh(
+        ['api', f'repos/{owner}/{repo}', '--jq', _REPOSITORY_QUERY],
+        check=False,
+        read=True,
+    )
+    if returncode == 0:
+        _parse_repository_facts(stdout)
+        return True
+    if _repository_not_found(stdout, stderr):
+        return False
+    raise _gh_error(returncode, stdout, stderr)
+
+
+def set_default_branch(
+    owner: str,
+    repo: str,
+    branch: str,
+) -> None:
+    """Request one GitHub repository default-branch update.
+
+    Args:
+        owner: GitHub repository owner.
+        repo: GitHub repository name.
+        branch: Requested default branch.
+
+    Raises:
+        PubanonError: The GitHub request fails.
+    """
+    _gh(
+        [
+            'api',
+            '-X',
+            'PATCH',
+            f'repos/{owner}/{repo}',
+            '-f',
+            f'default_branch={branch}',
+        ]
+    )
+
+
+def set_visibility(owner: str, repo: str, visibility: str) -> None:
+    """Set one repository's visibility.
+
+    Args:
+        owner: GitHub repository owner.
+        repo: GitHub repository name.
+        visibility: Explicit target visibility.
+
+    Raises:
+        PubanonError: The mutation fails.
+    """
+    _gh(
+        [
+            'api',
+            '-X',
+            'PATCH',
+            f'repos/{owner}/{repo}',
+            '-f',
+            f'visibility={visibility}',
+        ]
+    )
+
+
+def time_left(deadline: float | None, clock: Callable[[], float]) -> float | None:
+    """Return the positive time before an optional monotonic deadline.
+
+    Args:
+        deadline: Monotonic deadline, or `None` for an unbounded budget.
+        clock: The caller's monotonic clock, read only for a bounded budget.
+
+    Returns:
+        Seconds left, or `None` when the budget is unbounded.
+
+    Raises:
+        ObservationTimeoutError: The deadline has passed.
+    """
+    if deadline is None:
+        return None
+    remaining = deadline - clock()
+    if remaining <= 0:
+        raise ObservationTimeoutError
+    return remaining
+
+
+def find_release_by_id(
+    dest: Destination, release_id: int, *, deadline: float | None = None
+) -> GitHubRelease | None:
+    """Read one release page by identifier, returning `None` on HTTP 404.
+
+    Args:
+        dest: Verified GitHub destination.
+        release_id: Identifier of the requested page.
+        deadline: Monotonic deadline for the lookup, including read retries.
+
+    Raises:
+        PubanonError: The request fails otherwise or returns an invalid page.
+        ObservationTimeoutError: The deadline or host request expires.
+    """
+    returncode, stdout, stderr = _gh(
+        ['api', f'repos/{dest.owner}/{dest.repo}/releases/{release_id}'],
+        check=False,
+        timeout=time_left(deadline, _monotonic),
+        read=True,
+    )
+    if returncode:
+        if _http_status(stdout, stderr) == HTTPStatus.NOT_FOUND:
+            return None
+        raise _gh_error(returncode, stdout, stderr)
+    return _requested_release(stdout, release_id)
+
+
+def read_remote_refs(dest: Destination, *, timeout: float | None = None) -> RemoteRefs:
+    """Read destination references without creating an advisory store.
+
+    Args:
+        dest: Verified destination carrying the derived transport URL.
+        timeout: Optional maximum transport-read duration in seconds.
+
+    Returns:
+        The optional main tip, direct tags, and sorted non-main branches.
+
+    Raises:
+        PubanonError: Transport or reference parsing fails.
+        ObservationTimeoutError: The supplied transport timeout expires.
+    """
+    return _remote_refs(_ls_remote_output(dest, timeout=timeout))
+
+
+def read_workflow_run(
+    coordinates: tuple[str, str],
+    run_id: int,
+    *,
+    timeout: float | None = None,
+) -> WorkflowRun | None:
+    """Read a run through its verified repository and confirm its identity.
+
+    Args:
+        coordinates: Verified repository owner and name.
+        run_id: Validated positive identifier from a host response.
+        timeout: Request deadline in seconds, or `None` for no deadline.
+
+    Returns:
+        The run, or `None` for HTTP 404, which GitHub can briefly answer for a
+        run it has just started.
+
+    Raises:
+        PubanonError: The read failed or the returned fields or identity are
+            invalid.
+        ObservationTimeoutError: The host request expired.
+    """
+    owner, repo = coordinates
+    returncode, stdout, stderr = _gh(
+        ['api', f'repos/{owner}/{repo}/actions/runs/{run_id}'],
+        check=False,
+        timeout=timeout,
+        read=True,
+    )
+    if returncode:
+        if _http_status(stdout, stderr) == HTTPStatus.NOT_FOUND:
+            return None
+        raise _gh_error(returncode, stdout, stderr)
+    run = _workflow_run(_json_object(stdout, 'workflow run'))
+    if run.identifier != run_id:
+        raise PubanonError('invalid workflow run response')
+    return run
 
 
 def repository_facts(
@@ -2228,16 +2517,6 @@ def repository_settings(
     )
 
 
-def repository_url(owner: str, repo: str) -> str:
-    """Format the Git transport URL for validated repository coordinates.
-
-    Args:
-        owner: Repository owner already validated by the caller.
-        repo: Main or staging repository name already validated by the caller.
-    """
-    return _URL_TEMPLATE.format(owner=owner, repo=repo)
-
-
 def repository_variable(
     coordinates: tuple[str, str], name: str, *, timeout: float | None = None
 ) -> str | None:
@@ -2280,33 +2559,6 @@ def repository_variable(
     return value
 
 
-def repository_visible(owner: str, repo: str) -> bool:
-    """Report whether a repository is visible to this GitHub request.
-
-    Args:
-        owner: GitHub repository owner.
-        repo: GitHub repository name.
-
-    Returns:
-        `True` for a successful read and `False` for a classified HTTP 404.
-
-    Raises:
-        PubanonError: The response is invalid or the result is neither success
-            nor a classified HTTP 404.
-    """
-    returncode, stdout, stderr = _gh(
-        ['api', f'repos/{owner}/{repo}', '--jq', _REPOSITORY_QUERY],
-        check=False,
-        read=True,
-    )
-    if returncode == 0:
-        _parse_repository_facts(stdout)
-        return True
-    if _repository_not_found(stdout, stderr):
-        return False
-    raise _gh_error(returncode, stdout, stderr)
-
-
 def require_authenticated_account(
     expected: str,
     *,
@@ -2342,56 +2594,6 @@ def require_authenticated_account(
             ),
         )
     return actual
-
-
-def set_default_branch(
-    owner: str,
-    repo: str,
-    branch: str,
-) -> None:
-    """Request one GitHub repository default-branch update.
-
-    Args:
-        owner: GitHub repository owner.
-        repo: GitHub repository name.
-        branch: Requested default branch.
-
-    Raises:
-        PubanonError: The GitHub request fails.
-    """
-    _gh(
-        [
-            'api',
-            '-X',
-            'PATCH',
-            f'repos/{owner}/{repo}',
-            '-f',
-            f'default_branch={branch}',
-        ]
-    )
-
-
-def set_visibility(owner: str, repo: str, visibility: str) -> None:
-    """Set one repository's visibility.
-
-    Args:
-        owner: GitHub repository owner.
-        repo: GitHub repository name.
-        visibility: Explicit target visibility.
-
-    Raises:
-        PubanonError: The mutation fails.
-    """
-    _gh(
-        [
-            'api',
-            '-X',
-            'PATCH',
-            f'repos/{owner}/{repo}',
-            '-f',
-            f'visibility={visibility}',
-        ]
-    )
 
 
 def settings_differences(
@@ -2525,63 +2727,6 @@ def create_repository(
     _apply_created_settings(dest, settings, settings_recovery)
 
 
-def sync_repository_description(dest: Destination, description: str) -> bool:
-    """Apply a configured description to an existing repository and verify it.
-
-    Args:
-        dest: Verified destination whose description may be changed.
-        description: Content-checked description; an empty string clears it.
-
-    Returns:
-        Whether the description needed an update.
-
-    Raises:
-        PubanonError: The description could not be read, updated, or verified.
-            A failed update or verification may leave the description changed.
-    """
-    if repository_settings(dest.owner, dest.repo).description == description:
-        return False
-    _gh(
-        [
-            'api',
-            '-X',
-            'PATCH',
-            f'repos/{dest.owner}/{dest.repo}',
-            '-f',
-            f'description={description}',
-        ]
-    )
-    actual = repository_settings(dest.owner, dest.repo).description
-    if actual != description:
-        raise PubanonError(
-            'repository description did not match after update',
-            expected=escape(description),
-            actual=escape(actual),
-        )
-    return True
-
-
-def time_left(deadline: float | None, clock: Callable[[], float]) -> float | None:
-    """Return the positive time before an optional monotonic deadline.
-
-    Args:
-        deadline: Monotonic deadline, or `None` for an unbounded budget.
-        clock: The caller's monotonic clock, read only for a bounded budget.
-
-    Returns:
-        Seconds left, or `None` when the budget is unbounded.
-
-    Raises:
-        ObservationTimeoutError: The deadline has passed.
-    """
-    if deadline is None:
-        return None
-    remaining = deadline - clock()
-    if remaining <= 0:
-        raise ObservationTimeoutError
-    return remaining
-
-
 def _verify_destination(
     expected: Destination,
     *,
@@ -2618,6 +2763,42 @@ def _verify_destination(
             recovery=_destination_recovery('repository visibility', visibility, project_file),
         )
     return expected
+
+
+def sync_repository_description(dest: Destination, description: str) -> bool:
+    """Apply a configured description to an existing repository and verify it.
+
+    Args:
+        dest: Verified destination whose description may be changed.
+        description: Content-checked description; an empty string clears it.
+
+    Returns:
+        Whether the description needed an update.
+
+    Raises:
+        PubanonError: The description could not be read, updated, or verified.
+            A failed update or verification may leave the description changed.
+    """
+    if repository_settings(dest.owner, dest.repo).description == description:
+        return False
+    _gh(
+        [
+            'api',
+            '-X',
+            'PATCH',
+            f'repos/{dest.owner}/{dest.repo}',
+            '-f',
+            f'description={description}',
+        ]
+    )
+    actual = repository_settings(dest.owner, dest.repo).description
+    if actual != description:
+        raise PubanonError(
+            'repository description did not match after update',
+            expected=escape(description),
+            actual=escape(actual),
+        )
+    return True
 
 
 def verify_destination(

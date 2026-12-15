@@ -6,7 +6,6 @@ import csv
 import io
 import os
 import shlex
-import sys
 import tomllib
 from dataclasses import replace
 from pathlib import Path
@@ -29,6 +28,7 @@ from pubanon._terminal import (
     escape,
     fields,
     heading,
+    interactive_input,
     next_step,
     output,
     path_text,
@@ -250,15 +250,16 @@ def _init_source(paths: _config.Paths) -> tuple[Path, str | None]:
 def _manual_required_checks(default: tuple[str, ...]) -> tuple[str, ...]:
     """Read check names with CSV quoting so commas inside names are preserved."""
     output('Quote names containing commas, for example "test (linux, 3.13)".', kind='note')
+    prompt = (
+        'Required CI checks (comma separated, blank to keep, none to clear) '
+        f'[{escape(_check_names_csv(default))}]'
+        if default
+        else 'Required CI checks (comma separated, blank for none)'
+    )
     while True:
-        raw_checks = ask(
-            (
-                'Required CI checks (comma separated, blank to keep, none to clear)'
-                if default
-                else 'Required CI checks (comma separated, blank for none)'
-            ),
-            default=_check_names_csv(default),
-        )
+        raw_checks = ask(prompt, default='')
+        if not raw_checks:
+            return default
         try:
             fields = next(csv.reader([raw_checks], skipinitialspace=True, strict=True))
         except csv.Error:
@@ -300,44 +301,6 @@ def _read_init_draft(ctx: _context.ProjectContext, resume: str) -> _init_draft.D
     except _init_draft.InvalidDraftError:
         _recover_invalid_draft(ctx, resume)
         return None
-
-
-def _load_init_draft(
-    ctx: _context.ProjectContext,
-    commit: str,
-    route: str | None,
-    source_tags: bool | None,
-    resume: str,
-) -> _init_draft.Draft:
-    """Offer a saved draft without silently discarding or finalizing it."""
-    draft = _read_init_draft(ctx, resume)
-    if draft is not None and _choose_saved_draft(ctx, draft, resume) == 'start over':
-        draft = None
-    if draft is None:
-        draft = _init_draft.Draft(
-            ctx.project.source_path, commit, ctx.project.self_publication, source_tags=True
-        )
-    elif draft.commit != commit:
-        print(
-            'The source changed. Review the updated selection; your earlier choices are retained.'
-        )
-        pending = ('selection', *(step for step in draft.pending if step != 'selection'))
-        draft = replace(draft, commit=commit, phase='flagged', pending=pending)
-    if ctx.project.self_publication:
-        draft = replace(draft, self_publication=True)
-    if route is not None:
-        draft = replace(
-            draft,
-            publication_route=route,
-            pending=tuple(step for step in draft.pending if step != 'publication_route'),
-        )
-    if source_tags is not None:
-        draft = replace(
-            draft,
-            source_tags=source_tags,
-            pending=tuple(step for step in draft.pending if step != 'source_tags'),
-        )
-    return _checkpoint_init(ctx, draft)
 
 
 def _release_pages_answer(project: _config.ProjectConfig) -> str:
@@ -454,6 +417,49 @@ def _edit_release_pages_section(
     return project
 
 
+def _reopen_selection(draft: _init_draft.Draft) -> _init_draft.Draft:
+    """Review undecided files before returning to the remaining setup questions."""
+    pending = ('selection', *(step for step in draft.pending if step != 'selection'))
+    return replace(draft, phase='flagged', pending=pending)
+
+
+def _load_init_draft(
+    ctx: _context.ProjectContext,
+    commit: str,
+    route: str | None,
+    source_tags: bool | None,
+    resume: str,
+) -> _init_draft.Draft:
+    """Offer a saved draft without silently discarding or finalizing it."""
+    draft = _read_init_draft(ctx, resume)
+    if draft is not None and _choose_saved_draft(ctx, draft, resume) == 'start over':
+        draft = None
+    if draft is None:
+        draft = _init_draft.Draft(
+            ctx.project.source_path, commit, ctx.project.self_publication, source_tags=True
+        )
+    elif draft.commit != commit:
+        print(
+            'The source changed. Review the updated selection; your earlier choices are retained.'
+        )
+        draft = _reopen_selection(replace(draft, commit=commit))
+    if ctx.project.self_publication:
+        draft = replace(draft, self_publication=True)
+    if route is not None:
+        draft = replace(
+            draft,
+            publication_route=route,
+            pending=tuple(step for step in draft.pending if step != 'publication_route'),
+        )
+    if source_tags is not None:
+        draft = replace(
+            draft,
+            source_tags=source_tags,
+            pending=tuple(step for step in draft.pending if step != 'source_tags'),
+        )
+    return _checkpoint_init(ctx, draft)
+
+
 def _replace_project_context(
     ctx: _context.ProjectContext,
     project: _config.ProjectConfig,
@@ -516,13 +522,11 @@ def _project_from_draft(
             draft.pull_requests,
             draft.discussions,
         )
-    release_page = replace(
-        ctx.project.release_page or _config.ReleasePageSettings(),
+    release_page = _config.ReleasePageSettings(
         enabled=draft.release_pages,
         draft=True if draft.release_page_drafts else None,
+        changelog_section=draft.release_page_sections,
     )
-    if draft.release_page_sections is not None:
-        release_page = replace(release_page, changelog_section=draft.release_page_sections)
     project = replace(
         ctx.project,
         allow=tuple(allow),
@@ -547,10 +551,8 @@ def _draft_group_choice(
     """Resolve one unmatched group and retain its decision for resume or Back."""
     proposed = _project_from_draft(ctx, snapshot, draft)
     paths = _decision_paths(ctx, snapshot)
-    flagged = set(_policy.secret_like(paths, ()))
-    ordinary = [path for path in paths if path not in flagged]
     decision = _selection.ask_next_group(
-        ordinary,
+        paths,
         proposed.project.allow,
         proposed.project.deny,
         global_deny=_config.global_deny(ctx.global_config),
@@ -685,7 +687,7 @@ def _report_unselected_paths(paths: list[str]) -> None:
 
 
 def _review_relocation(project: _config.ProjectConfig, source: Path, *, yes: bool) -> None:
-    """Require distinguishable source paths before approving relocation."""
+    """Show both source paths and require interactive approval for relocation."""
     heading('Source relocation')
     for label, value in {
         'Old source': path_text(project.source_path),
@@ -703,7 +705,7 @@ def _review_relocation(project: _config.ProjectConfig, source: Path, *, yes: boo
 
 
 def _select_check_numbers(names: tuple[str, ...]) -> tuple[str, ...] | None:
-    """Select numbered checks, or return None to go back to the check menu."""
+    """Select numbered checks, or return `None` to go back to the check menu."""
     while True:
         selected = ask('Check numbers (spaces or commas, for example 1 3; back to return)')
         if selected.strip().casefold() == 'back':
@@ -1033,7 +1035,7 @@ def _edit_project_section(
 
 def _edit_existing_project(ctx: _context.ProjectContext) -> None:
     """Review, change, and save the settings of an existing project."""
-    if not sys.stdin.isatty():
+    if not interactive_input():
         raise PubanonError(
             'init --edit requires an interactive terminal',
             recovery='rerun pubanon init --edit in an interactive terminal',
@@ -1092,6 +1094,11 @@ def _initial_project(
     )
     draft = _load_init_draft(ctx, pinned.commit, route, source_tags, resume)
     try:
+        if draft.phase != 'flagged' and _unselected_paths(
+            _project_from_draft(ctx, snapshot, draft), snapshot
+        ):
+            print('Some files need a decision. Your earlier choices are retained.')
+            draft = _reopen_selection(draft)
         while draft.pending:
             step = draft.pending[0]
             if step == 'selection':
@@ -1119,6 +1126,13 @@ def _initial_project(
 
 def command_init(args: argparse.Namespace) -> None:
     """Initialize, rebuild, or relocate one project registration.
+
+    Args:
+        args: Parsed `init` options. `project` must match any registration for
+            this source. Use `edit` alone or supply `relocate`,
+            `publication_route`, `source_tags` and `self_publication` as
+            needed.
+            `yes` cannot approve relocation or answer first-run questions.
 
     Raises:
         PubanonError: Configuration, source safety, registration, or saving
@@ -1184,7 +1198,9 @@ def command_init(args: argparse.Namespace) -> None:
                     ),
                     self_publication=project.self_publication or self_publication_changed,
                 )
-                _config.install_project(paths, project)
+                _config.install_project(
+                    paths, project, save_recovery='rerun pubanon init --relocate'
+                )
                 relocated = True
             else:
                 if route_changed or source_tags_changed or self_publication_changed:

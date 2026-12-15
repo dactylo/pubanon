@@ -104,7 +104,7 @@ def _match_source_span(text: str, start: int, end: int) -> tuple[int, int]:
     """Map one normalized match using only its overlapping source regions."""
     source_start = 0
     folded_start = 0
-    matched_source_start: int | None = None
+    matched_source_start = None
     matched_folded_start = 0
     while source_start < len(text):
         source_end = min(source_start + _SPAN_REGION_SIZE, len(text))
@@ -152,7 +152,7 @@ def first_match(data: bytes, term: str) -> tuple[int, int] | None:
     Returns:
         Zero-based, end-exclusive offsets covering all source contributors.
         The lowest byte offset wins; UTF-8 with surrogate escapes takes
-        precedence over Latin-1 on ties. None means neither view matches.
+        precedence over Latin-1 on ties. `None` means neither view matches.
     """
     needle = unicodedata.normalize('NFC', term).casefold()
     matches: list[tuple[int, int]] = []
@@ -213,7 +213,7 @@ def match_excerpt(data: bytes, start: int, end: int) -> tuple[str, tuple[int, in
 
     Returns:
         Text with at most 60 surrounding bytes on each side, bounded by LF
-        lines, with ellipses for omitted context. The character span is None
+        lines, with ellipses for omitted context. The character span is `None`
         when the matched bytes cannot be represented exactly as UTF-8 text.
         Callers own binary detection and terminal escaping.
     """

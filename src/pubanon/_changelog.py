@@ -39,8 +39,8 @@ class Lookup:
 
     Attributes:
         section: Section text without its heading or surrounding blank lines,
-            or None when there is no section.
-        reason: Why there is no section; None when `section` is set.
+            or `None` when there is no section.
+        reason: Why there is no section; `None` when `section` is set.
         lines: One-based line numbers of every matching heading when several
             match.
         near_misses: Up to three headings that mention the version without
@@ -96,7 +96,7 @@ def _is_version_character(character: str) -> bool:
 
 
 def _lines(data: bytes) -> list[str] | None:
-    """Split UTF-8 changelog bytes into lines, or return None for other bytes."""
+    """Split UTF-8 changelog bytes into lines, or return `None` for other bytes."""
     try:
         text = data.decode('utf-8')
     except UnicodeDecodeError:
@@ -153,7 +153,7 @@ def find_section(data: bytes, version: str, template: str | None = None) -> Look
     Args:
         data: Changelog bytes from the published snapshot.
         version: Strict `X.Y.Z` version, without a leading `v`.
-        template: Validated `changelog_heading`, or None for the built-in rule.
+        template: Valid `changelog_heading`, or `None` for the built-in rule.
 
     Returns:
         The section, or the reason there is none with any hints.
@@ -239,10 +239,12 @@ def recognize(data: bytes, template: str | None = None) -> _Recognition:
 
     Args:
         data: Changelog bytes from the source.
-        template: Validated `changelog_heading`, or None for the built-in rule.
+        template: Valid `changelog_heading`, or `None` for the built-in rule.
 
     Returns:
-        The recognized versions, newest first, or hints when there are none.
+        Distinct versions in descending numeric order. With no matches, a
+        readable file can supply near misses and a suggested template.
+        Invalid UTF-8 gives `readable=False` and no versions or hints.
     """
     lines = _lines(data)
     if lines is None:

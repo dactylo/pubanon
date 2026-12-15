@@ -18,6 +18,8 @@ from pubanon._config import (
     ProjectConfig,
     Settings,
     fingerprint,
+    load_project,
+    save_project,
     stage_repository,
 )
 from pubanon._errors import ObservationTimeoutError, OperationCanceled, PubanonError
@@ -34,7 +36,7 @@ from pubanon._snapshots._source import (
     read_snapshot,
 )
 from pubanon._terminal import color_context, verbose_context
-from tests._cli import FakeGhResponse
+from tests._cli import FakeGhResponse, capture_host_budgets
 from tests._cli import gh_calls as _calls
 from tests._git import git_bytes, git_env
 from tests._permissions import assert_private_mode
@@ -647,8 +649,10 @@ def test_candidate_next_action_uses_replacement_resulting_tip(tmp_path: Path) ->
     p = replace(configured, publication_route='staged', required_checks=('build',))
     record = replace(
         _literal_candidate(g, p),
+        prestate_main='1' * 40,
         replaces='e' * 40,
-        replace_scope='all',
+        replace_scope='one',
+        replayed=(_records.ReplayEntry('1' * 40, 'f' * 40),),
         tip='f' * 40,
         poststate_tags={},
     )
@@ -883,6 +887,34 @@ def test_first_push_uses_only_candidate_main_ref_and_records_exact_coordinates(
     assert_private_mode(stage_path, 0o600)
 
 
+def test_first_stage_refuses_sensitive_description_before_creation(
+    tmp_path: Path, fake_gh: Path, make_repo: Callable[..., Path], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = make_paths(tmp_path)
+    g, project = _configs(make_repo(files={'README.md': 'first\n'}))
+    project = replace(project, extra_terms=('internal-example',))
+    _build_candidate(paths, g, project)
+    settings = Settings(
+        'internal-example',
+        'main',
+        issues=False,
+        wiki=False,
+        projects=False,
+        pull_requests=False,
+        discussions=False,
+    )
+    project = replace(project, settings=settings)
+    _host_responses(fake_gh, project, absent=True)
+
+    def _unexpected_prompt(_question: str) -> Never:
+        pytest.fail('asked to create staging with a blocked description')
+
+    monkeypatch.setattr(_stage, 'confirm', _unexpected_prompt)
+    with pytest.raises(PubanonError, match='description did not pass content checks'):
+        _stage.stage_push(paths, g, project, yes=True)
+    assert all('POST' not in call for call in _calls(tmp_path))
+
+
 def test_load_stage_refuses_unknown_schema_with_repair_or_forget_recovery(tmp_path: Path) -> None:
     paths = make_paths(tmp_path)
     stage_path = paths.data_dir / 'projects' / 'example' / 'stage.toml'
@@ -1050,11 +1082,20 @@ def test_repair_unreadable_tracking_stops_before_host_access(
     assert path.is_dir()
 
 
-def test_save_stage_backs_up_exact_malformed_bytes_before_replacement(tmp_path: Path) -> None:
+@pytest.mark.parametrize(
+    'content', [b'\xff\x00malformed', b'bad = ' + b'[' * 2000], ids=['encoding', 'nested']
+)
+def test_save_stage_backs_up_exact_malformed_bytes_before_replacement(
+    tmp_path: Path, content: bytes
+) -> None:
     paths = make_paths(tmp_path)
     stage_path = paths.data_dir / 'projects' / 'example' / 'stage.toml'
     stage_path.parent.mkdir(parents=True)
-    stage_path.write_bytes(b'\xff\x00malformed')
+    stage_path.write_bytes(content)
+
+    with pytest.raises(PubanonError, match='invalid stage record') as error:
+        _stage.load_stage(paths, 'example')
+    assert 'pubanon stage repair' in (error.value.recovery or '')
 
     new = _stage._StageRecord('a' * 40, 'stage-owner', 'staging-repo')
     _save_stage(paths, 'example', new)
@@ -1063,7 +1104,7 @@ def test_save_stage_backs_up_exact_malformed_bytes_before_replacement(tmp_path: 
     assert_private_mode(stage_path, 0o600)
     backups = list(stage_path.parent.glob('stage.toml.backup-*'))
     assert len(backups) == 1
-    assert backups[0].read_bytes() == b'\xff\x00malformed'
+    assert backups[0].read_bytes() == content
     assert_private_mode(backups[0], 0o600)
 
 
@@ -1489,6 +1530,28 @@ def test_stage_delete_refuses_configured_final_repository_alias_before_host_acce
         _stage.stage_delete(paths, global_config, project, yes=True)
 
 
+def test_stage_delete_reports_verified_deletion_if_tracking_cannot_be_removed(
+    tmp_path: Path, fake_gh: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, g, project = _delete_scenario(tmp_path)
+    _clean_responses(fake_gh, (project.owner, stage_repository(project)))
+    tracking = paths.project_data(project.name) / 'stage.toml'
+    unlink = Path.unlink
+
+    def _deny_tracking(path: Path, *, missing_ok: bool = False) -> None:
+        if path == tracking:
+            raise PermissionError
+        unlink(path, missing_ok=missing_ok)
+
+    monkeypatch.setattr(Path, 'unlink', _deny_tracking)
+    with pytest.raises(PubanonError) as caught:
+        _stage.stage_delete(paths, g, project, yes=True)
+    assert tracking.exists()
+    assert caught.value.fact == 'deleted staging repository stage-owner/staging-repo'
+    assert str(caught.value) == 'cannot remove local staging tracking'
+    assert 'pubanon stage forget' in (caught.value.recovery or '')
+
+
 def test_stage_delete_routes_account_requirement_with_staging_authority(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1740,7 +1803,9 @@ def test_replacement_stages_resulting_tip_with_distinct_tree(
     fake_gh: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    paths, global_config, project, candidate = complete_replacement(tmp_path, stage=True)
+    paths, global_config, project, candidate = complete_replacement(
+        tmp_path, stage=True, tagged=True
+    )
     assert candidate.tip is not None
     assert candidate.tip != candidate.commit
     store = _store.store_path(paths, project.name)
@@ -1751,7 +1816,19 @@ def test_replacement_stages_resulting_tip_with_distinct_tree(
     _host_responses(fake_gh, project)
     monkeypatch.setattr(_host, '_URL_TEMPLATE', host.as_uri())
 
-    _stage.stage_push(paths, global_config, project, yes=True)
+    def _approve(_question: str) -> bool:
+        return True
+
+    monkeypatch.setattr(_stage, 'confirm', _approve)
+    capture = StringIO()
+    with redirect_stdout(capture):
+        _stage.stage_push(paths, global_config, project, yes=False)
+        _stage.stage_status(paths, global_config, project)
+    label = f'v2.0.0 ({candidate.tip[:12]})'
+    rendered = ' '.join(capture.getvalue().split())
+    assert f'Prepared snapshot: {label}' in rendered
+    assert f'Staged {label} in private repository' in rendered
+    assert f'Staged: {label}, same as the prepared snapshot' in rendered
 
     saved = _stage.load_stage(paths, project.name)
     assert saved is not None
@@ -1885,16 +1962,26 @@ def test_stage_forget_only_removes_local_tracking(
     source = make_repo(files={'README.md': 'first\n'})
     paths = make_paths(tmp_path)
     global_config, project = _configs(source)
-    project = replace(project, publication_route='staged')
+    project = replace(
+        project,
+        publication_route='staged',
+        settings=Settings(
+            '',
+            'main',
+            issues=True,
+            wiki=False,
+            projects=False,
+            pull_requests=False,
+            discussions=False,
+        ),
+    )
+    save_project(paths, project)
     candidate = _build_candidate(paths, global_config, project)
     git_objects_before = git_bytes(source, 'count-objects', '-v')
-    config_before = (global_config, project)
     stage_path = paths.data_dir / 'projects' / project.name / 'stage.toml'
     if content is not None:
         stage_path.parent.mkdir(parents=True, exist_ok=True)
         stage_path.write_bytes(content)
-    sentinel = tmp_path / 'sentinel'
-    sentinel.write_bytes(b'unchanged')
 
     def _unexpected(*_args: object, **_kwargs: object) -> Never:
         pytest.fail('forget accessed the host')
@@ -1905,12 +1992,12 @@ def test_stage_forget_only_removes_local_tracking(
     _stage.stage_forget(paths, project, yes=True)
 
     assert not stage_path.exists()
-    assert sentinel.read_bytes() == b'unchanged'
     assert _records.load_candidate(paths, project.name) == candidate
     assert git_bytes(source, 'count-objects', '-v') == git_objects_before
-    assert (global_config, project) == config_before
+    saved = load_project(paths, project.name)
+    assert saved.publication_route == 'staged'
     assert _calls(tmp_path) == []
-    assert _stage.candidate_next_action(paths, global_config, project, candidate) == (
+    assert _stage.candidate_next_action(paths, global_config, saved, candidate) == (
         'pubanon stage push'
     )
     if content is not None:
@@ -2003,6 +2090,7 @@ def test_stage_push_refuses_unrequested_checks_before_confirmation(
     _build_candidate(paths, g, p)
     monkeypatch.setattr(_host, '_URL_TEMPLATE', bare.as_uri())
     variable_read = ['api', 'repos/stage-owner/staging-repo/actions/variables/CI_RUN_ON_PUSH']
+    capture_host_budgets(monkeypatch)
     responses = _host_responses(fake_gh, p)
     fake_gh.write_text(
         json.dumps(
@@ -2427,6 +2515,24 @@ def test_stage_status_without_required_checks_recommends_publication(
     assert not any('/check-runs?' in ' '.join(call) for call in _calls(tmp_path))
 
 
+def test_status_keeps_host_failure_when_prepared_snapshot_is_invalid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    paths, g, project = _delete_scenario(tmp_path)
+    failure = PubanonError('account mismatch', recovery='check the configured account')
+
+    def _fail(*_args: object, **_kwargs: object) -> Never:
+        raise failure
+
+    monkeypatch.setattr(_host, 'require_authenticated_account', _fail)
+    _records.candidate_path(paths, project.name).write_bytes(b'invalid')
+    with pytest.raises(PubanonError) as caught:
+        _stage.stage_status(paths, g, project)
+    assert caught.value is failure
+    assert caught.value.recovery == 'check the configured account'
+    assert 'invalid snapshot record' in capsys.readouterr().out
+
+
 def test_status_tracking_reports_an_unreadable_record_as_a_warning_sentence(
     tmp_path: Path, capsys: pytest.CaptureFixture[str]
 ) -> None:
@@ -2797,6 +2903,11 @@ def test_empty_stage_selects_default_after_main_exists_and_preserves_creation_se
     monkeypatch.setattr(_host, '_URL_TEMPLATE', host.as_uri())
 
     def _approve(_prompt: str) -> str:
+        if absent:
+            preview = capture.getvalue()
+            assert 'Staging description' in preview
+            assert 'Wiki: on' in ' '.join(preview.split())
+            assert 'main' in preview
         return 'y'
 
     monkeypatch.setattr('builtins.input', _approve)
@@ -3131,11 +3242,11 @@ def test_repair_unresolved_observations_preserve_tracking(
         fake_gh.write_text(json.dumps(responses))
     elif state == 'read-failure':
         monkeypatch.setattr(_host, 'read_remote_refs', _fail_stage_refs_read)
-    refs = git_bytes(host, 'show-ref') if state != 'empty' else b''
+    refs = git_bytes(host, 'for-each-ref')
     with pytest.raises(PubanonError) as exc_info:
         _stage.stage_repair(paths, global_config, project, yes=True)
     assert path.read_bytes() == b'prior malformed evidence'
-    assert (git_bytes(host, 'show-ref') if state != 'empty' else b'') == refs
+    assert git_bytes(host, 'for-each-ref') == refs
     assert exc_info.value.recovery
     if state in {'unknown', 'empty'}:
         assert 'stage push' in exc_info.value.recovery
@@ -3492,10 +3603,18 @@ def test_status_verbose_shows_matching_commit_once(
     )
     status_responses(fake_gh, project, candidate.commit, {})
     capsys.readouterr()
+    reads = 0
 
+    def _read(selected: Paths, name: str) -> _records.CandidateRecord | None:
+        nonlocal reads
+        reads += 1
+        return _records.load_candidate(selected, name)
+
+    monkeypatch.setattr(_stage, 'load_candidate', _read)
     with verbose_context(enabled=True):
         _stage.stage_status(paths, global_config, project)
 
+    assert reads == 1
     rendered = capsys.readouterr().out
     assert 'Staging repository stage-owner/staging-repo (private)' in rendered
     assert f'Recorded staged commit: {candidate.commit}' in rendered
@@ -3608,7 +3727,7 @@ def test_status_reports_observed_facts_before_actionable_errors(
 
 
 @pytest.mark.slow
-@pytest.mark.parametrize('candidate_state', ['same', 'different', 'absent'])
+@pytest.mark.parametrize('candidate_state', ['same', 'different', 'absent', 'pending'])
 def test_status_compares_prepared_candidate_but_checks_recorded_snapshot(
     candidate_state: str,
     tmp_path: Path,
@@ -3622,6 +3741,20 @@ def test_status_compares_prepared_candidate_but_checks_recorded_snapshot(
     project = replace(project, required_checks=('CI',))
     prepared = replace(candidate, commit='b' * 40) if candidate_state == 'different' else candidate
     prepared = replace(prepared, fingerprint=_candidate.fingerprint(global_config, project))
+    if candidate_state == 'pending':
+        old = candidate.commit
+        prepared = replace(
+            prepared,
+            commit='b' * 40,
+            replaces=old,
+            prestate_main=old,
+            replace_scope='one',
+            tip='b' * 40,
+            poststate_tags={},
+        )
+        _records.save_rewrite(
+            paths, project.name, _records.RewriteRecord(prepared.commit, old, old, (), 'replaying')
+        )
 
     def _candidate_read(_paths: Paths, _project: str) -> _candidate.CandidateRecord | None:
         return None if candidate_state == 'absent' else prepared
@@ -3642,6 +3775,10 @@ def test_status_compares_prepared_candidate_but_checks_recorded_snapshot(
         assert rendered.rstrip().endswith('Next: pubanon stage push')
     elif candidate_state == 'same':
         assert 'same as the prepared snapshot' in rendered
+    elif candidate_state == 'pending':
+        assert 'verification pending' in rendered
+        assert 'pubanon stage push' not in rendered
+        assert rendered.rstrip().endswith('Next: pubanon prepare --continue')
     else:
         assert 'same as the prepared snapshot' not in rendered
     assert git_bytes(host, 'for-each-ref') == before_refs
@@ -3881,11 +4018,11 @@ def test_stage_push_preview_names_cancelled_run_and_replaced_evidence(
     monkeypatch.setattr(_stage, 'confirm', _confirm)
     with pytest.raises(OperationCanceled):
         _stage.stage_push(
-            paths, g, p, yes=False, ci=_stage.StageCiOptions(full_tests=True, hosted=True)
+            paths, g, p, yes=False, ci=_stage.StageCiOptions(full_tests=False, hosted=True)
         )
     output = capsys.readouterr().out
     assert 'CI workflow: ci.yml' in output
-    assert 'CI inputs:   hosted=true, full_tests=true' in output
+    assert 'CI inputs:   hosted=true, full_tests=false' in output
     assert 'Creates variable: CI_RUN_ON_PUSH=false' in output
     assert 'Cancels: #10 pending\\x1b[31m' in output
     assert 'Replaces evidence: #9 passed\\x0aforged (passed)' in output
@@ -3914,7 +4051,8 @@ def test_stage_push_refuses_required_checks_missing_from_the_connected_workflow(
     assert raised.value.recovery is not None
     assert 'correct the required checks' in raised.value.recovery
     assert 'pubanon init --edit' in raised.value.recovery
-    assert 'prepare a new snapshot' in raised.value.recovery
+    assert 'pubanon discard' in raised.value.recovery
+    assert 'pubanon prepare' in raised.value.recovery
     assert _calls(tmp_path) == []
 
 
@@ -3941,12 +4079,15 @@ def test_stage_push_reports_staged_snapshot_when_ci_request_fails(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     host, paths, g, p, record = _ci_candidate(tmp_path, make_repo, monkeypatch)
+    capture_host_budgets(monkeypatch)
     responses = _host_responses(fake_gh, p)
-    actions = _ci_responses(record.commit)
+    actions = _ci_responses(record.commit, hosted=False, full_tests=True)
     actions[5].update(stdout=json.dumps({'status': '403'}), returncode=1)
     fake_gh.write_text(json.dumps(responses + actions))
     with pytest.raises(PubanonError, match='GitHub refused the CI request'):
-        _stage.stage_push(paths, g, p, yes=True)
+        _stage.stage_push(
+            paths, g, p, yes=True, ci=_stage.StageCiOptions(full_tests=True, hosted=False)
+        )
     assert f'Staged snapshot ({record.commit[:12]})' in capsys.readouterr().out
     assert git_bytes(host, 'rev-parse', 'main').decode().strip() == record.commit
     assert _stage.load_stage(paths, p.name) == _stage._StageRecord(
@@ -3962,6 +4103,7 @@ def test_stage_push_same_commit_requests_another_run(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     host, paths, g, p, record = _ci_candidate(tmp_path, make_repo, monkeypatch)
+    capture_host_budgets(monkeypatch)
     responses = _host_responses(fake_gh, p)
     actions = _ci_responses(record.commit, variable='FALSE')
     fake_gh.write_text(json.dumps(responses + actions))
@@ -3977,7 +4119,10 @@ def test_stage_push_same_commit_requests_another_run(
     [
         (
             _CONNECTABLE_WORKFLOW,
-            'connect ci.yml with pubanon init --edit, then prepare a new snapshot',
+            (
+                'connect ci.yml with pubanon init --edit, then run '
+                'pubanon discard and pubanon prepare'
+            ),
         ),
         (
             _CONNECTABLE_WORKFLOW.replace('  push:\n', ''),
@@ -4143,6 +4288,7 @@ def test_stage_push_creates_variable_pushes_then_requests_ci(
     new_repository: bool,
 ) -> None:
     host, paths, g, p, record = _ci_candidate(tmp_path, make_repo, monkeypatch)
+    capture_host_budgets(monkeypatch)
     responses = _host_responses(fake_gh, p, absent=new_repository)
     actions = _ci_responses(record.commit, hosted=new_repository, full_tests=new_repository)
     action_args = [action['args'] for action in actions]
@@ -4225,16 +4371,22 @@ def test_stage_push_never_requests_ci_before_verified_stage_record(
     boundary: str,
 ) -> None:
     _, paths, g, p, record = _ci_candidate(tmp_path, make_repo, monkeypatch)
+    capture_host_budgets(monkeypatch)
     responses = _host_responses(fake_gh, p)
     actions = _ci_responses(record.commit)
     fake_gh.write_text(json.dumps(responses + actions))
 
+    reached = False
+
     def _fail(*_args: object, **_kwargs: object) -> Never:
+        nonlocal reached
+        reached = True
         raise PubanonError('injected boundary failure')
 
     monkeypatch.setattr(_host if boundary == 'push' else _stage, boundary, _fail)
     with pytest.raises(PubanonError):
         _stage.stage_push(paths, g, p, yes=True)
+    assert reached
     assert _stage.load_stage(paths, p.name) is None
     assert actions[4]['args'] not in _calls(tmp_path)
     assert actions[5]['args'] not in _calls(tmp_path)
@@ -4284,7 +4436,11 @@ def test_stage_status_reports_latest_requested_run(
             [
                 *json.loads(fake_gh.read_text()),
                 listing,
-                ci_jobs(coordinates, 9, *((name, 'success') for name in checks)),
+                *(
+                    [ci_jobs(coordinates, 9, *((name, 'success') for name in checks))]
+                    if checks
+                    else []
+                ),
                 listing,
             ]
         )
@@ -4457,8 +4613,7 @@ def test_verify_staged_target_refuses_unexpected_remote_refs(
         *,
         timeout: float | None = None,
     ) -> _host.RemoteRefs:
-        assert timeout is not None
-        assert timeout > 0
+        del timeout
         return _host.RemoteRefs('a' * 40, {'v1': 'b' * 40}, ())
 
     _store.store_path(paths, project.name)
@@ -4466,7 +4621,7 @@ def test_verify_staged_target_refuses_unexpected_remote_refs(
     monkeypatch.setattr(_host, 'read_remote_refs', _refs)
 
     with pytest.raises(PubanonError, match='unexpected staging reference') as raised:
-        _stage.verify_staged_target(paths, global_config, project, timeout=30)
+        _stage.verify_staged_target(paths, global_config, project)
 
     assert 'Git or GitHub' in (raised.value.recovery or '')
 
@@ -4492,7 +4647,7 @@ def test_verify_staged_target_requires_private_visibility_before_refs(
     monkeypatch.setattr(_host, 'read_remote_refs', _unexpected)
 
     with pytest.raises(PubanonError, match='staging repository facts') as exc_info:
-        _stage.verify_staged_target(paths, global_config, project, timeout=30)
+        _stage.verify_staged_target(paths, global_config, project)
 
     assert exc_info.value.expected is not None
     assert 'visibility=private' in exc_info.value.expected

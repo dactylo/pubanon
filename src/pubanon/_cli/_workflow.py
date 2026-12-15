@@ -67,7 +67,7 @@ def _published_run_context(
     """Return the verified host context when the declared publication completed."""
     if 'publish' not in stages or intended is None:
         return None
-    private_error: PubanonError | None = None
+    private_error = None
     try:
         destination = _host.verify_destination(ctx.paths, ctx.global_config, ctx.project)
     except PubanonError as exc:
@@ -164,7 +164,8 @@ def _run_inspect_stage(state: _RunState, *, publishing: bool) -> None:
     _inspect.inspection_copy(ctx, proof, workflow=True)
     print('Inspection does not pause this workflow for file review.')
     if not publishing:
-        print(_reports.publication_report(ctx.paths, proof, ctx.project))
+        report, _ = _reports.publication_report(ctx.paths, proof, ctx.project)
+        print(report)
 
 
 def _run_prepare_stage(args: argparse.Namespace, state: _RunState) -> None:
@@ -303,12 +304,14 @@ def _run_mutations(plan: _RunPlan) -> list[str]:
     return mutations
 
 
-def _run_watch_ci_stage(args: argparse.Namespace, state: _RunState, *, staged: bool) -> None:
+def _run_watch_ci_stage(
+    args: argparse.Namespace, ctx: _context.ProjectContext, *, staged: bool
+) -> None:
     """Invoke one exact-target CI watch stage."""
     _watch.watch_ci(
-        state.ctx.paths,
-        state.ctx.global_config,
-        state.ctx.project,
+        ctx.paths,
+        ctx.global_config,
+        ctx.project,
         staged=staged,
         version=None if staged else args.version,
         timeout=_watch.DEFAULT_TIMEOUT,
@@ -340,11 +343,11 @@ def _execute_run_stage(
     elif stage == 'stage push':
         _run_stage_push_stage(args, plan, state)
     elif stage == 'stage watch':
-        _run_watch_ci_stage(args, state, staged=True)
+        _run_watch_ci_stage(args, state.ctx, staged=True)
     elif stage == 'publish':
         _run_publish_stage(args, state)
     elif stage == 'repo watch':
-        _run_watch_ci_stage(args, state, staged=False)
+        _run_watch_ci_stage(args, plan.published_ctx or state.ctx, staged=False)
     elif stage == 'repo reveal':
         _run_reveal_stage(args, state)
     elif stage == 'package watch':
@@ -433,6 +436,12 @@ def _execute_run(args: argparse.Namespace, plan: _RunPlan) -> None:
 def command_run(args: argparse.Namespace) -> None:
     """Execute one declared workflow while holding the project lock.
 
+    Args:
+        args: Parsed `run` options for `project` and workflow `name`, including
+            `version`, `yes`, `acknowledge_new_paths` and page overrides.
+            Overrides require a `publish` stage. For a tagged publication, the
+            workflow fills in an omitted `version` from the prepared tag.
+
     Raises:
         PubanonError: Configuration, workflow selection, or a constituent
             workflow stage fails.
@@ -454,7 +463,11 @@ def command_run(args: argparse.Namespace) -> None:
         if args.yes and plan.stage_creation_needed:
             raise PubanonError(
                 '--yes cannot answer first-use staging repository creation',
-                recovery='run interactively: pubanon stage push',
+                recovery=(
+                    'run interactively: pubanon stage push'
+                    if plan.record is not None
+                    else 'rerun the workflow interactively without --yes'
+                ),
             )
         if args.yes:
             output('--yes: stages continue without asking.', kind='note')

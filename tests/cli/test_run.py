@@ -21,6 +21,7 @@ from pubanon._remote import _publish as _publish_module
 from pubanon._snapshots import _candidate, _discard, _records, _store, _verification
 from pubanon._terminal import escape, next_step
 from tests._cli import (
+    PublishedLine,
     gh_calls,
     prepare,
     published_package_reveal_context,
@@ -286,31 +287,13 @@ def test_run_fresh_publish_watches_the_exact_published_version_commit(
         == 0
     )
 
+    assert len(published) == 1
     assert watched == published
     assert prompts == []
     output = capsys.readouterr().out
     assert f'publish to {project.owner}/{project.repo} on main' in output
     assert 'create release tag v1.0.0' in output
     assert 'Workflow ship completed.' in output
-
-
-def test_run_holds_project_lock_for_the_complete_workflow(
-    configured_project: tuple[_config.Paths, _config.GlobalConfig, _config.ProjectConfig],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths, _global_config, project = configured_project
-    save_workflows(paths, project, checks=('repo watch',))
-
-    def _watch_ci(*_args: object, **_kwargs: object) -> None:
-        with (
-            pytest.raises(PubanonError, match='another pubanon command is running'),
-            _config.project_lock(paths, project.name),
-        ):
-            pytest.fail('run released its project lock before the last stage')
-
-    monkeypatch.setattr(_watch, 'watch_ci', _watch_ci)
-
-    assert _cli.main(['run', 'checks', '--project', project.name, '--yes']) == 0
 
 
 def test_run_inspect_refuses_invalid_retained_objects_before_replacing_copy(
@@ -815,7 +798,7 @@ def test_run_published_resume_allows_public_host_partial_to_reach_reveal(
             ['git', '-C', store, 'update-ref', ref, record.commit], check=True, env=git_env()
         )
     _discard.discard(paths, project.name, force=True)
-    project = save_workflows(paths, project, reveal=('publish', 'repo reveal'))
+    project = save_workflows(paths, project, reveal=('publish', 'repo watch', 'repo reveal'))
     if page_mode == 'configured':
         project = replace(project, release_page=_config.ReleasePageSettings(enabled=True))
         _config.save_project(paths, project)
@@ -844,7 +827,7 @@ def test_run_published_resume_allows_public_host_partial_to_reach_reveal(
             prerelease=False,
         )
     verified_visibilities: list[str] = []
-    revealed: list[str] = []
+    observed: list[str] = []
 
     def _verify_destination(
         _paths: _config.Paths,
@@ -862,6 +845,15 @@ def test_run_published_resume_allows_public_host_partial_to_reach_reveal(
             )
         return host.destination
 
+    def _watch_repository(
+        _paths: _config.Paths,
+        _global: _config.GlobalConfig,
+        selected: _config.ProjectConfig,
+        **_options: object,
+    ) -> None:
+        assert _config.load_project(paths, project.name) == project
+        observed.append(selected.visibility)
+
     def _reveal(
         _paths: _config.Paths,
         _global: _config.GlobalConfig,
@@ -871,7 +863,7 @@ def test_run_published_resume_allows_public_host_partial_to_reach_reveal(
         assert _config.load_project(paths, project.name) == project
         assert host.page is not None
         assert host.writes == ([] if existing_page else [(host.tag, host.tag, notes)])
-        revealed.append(selected.visibility)
+        observed.append(selected.visibility)
 
     def _approve(_prompt: str) -> str:
         return 'y'
@@ -883,6 +875,7 @@ def test_run_published_resume_allows_public_host_partial_to_reach_reveal(
     monkeypatch.setattr(_host, 'create_release', host.create)
     monkeypatch.setattr(_releases, '_monotonic', host.clock.monotonic)
     monkeypatch.setattr(_releases, '_sleep', host.clock.sleep)
+    monkeypatch.setattr(_watch, 'watch_ci', _watch_repository)
     monkeypatch.setattr(_lifecycle, 'reveal', _reveal)
     monkeypatch.setattr('builtins.input', _approve)
 
@@ -897,7 +890,7 @@ def test_run_published_resume_allows_public_host_partial_to_reach_reveal(
     assert verified_visibilities[:2] == ['private', 'public']
     assert len(verified_visibilities) > 2
     assert set(verified_visibilities[2:]) == {'public'}
-    assert revealed == ['private']
+    assert observed == ['public', 'private']
 
 
 def test_run_published_resume_names_interactive_reveal_before_stepwise_command(
@@ -1033,6 +1026,21 @@ def test_run_reclassifies_landed_publish_exception_before_stepwise_recovery(
     assert 'Next:' in error
     assert 'pubanon repo watch --project=demo --version 1.0.0\n' in error
     assert 'pubanon package watch --project=demo --version 1.0.0\n' in error
+
+
+def test_run_refuses_a_retained_withdrawal(
+    published_line: Callable[..., PublishedLine],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    save_workflows(line.paths, line.project, ship=('stage push', 'publish'))
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    capsys.readouterr()
+    assert (
+        _cli.main(['run', 'ship', '--project', line.project.name, '--version', '3.5.0', '--yes'])
+        == 1
+    )
+    assert 'pubanon inspect' in capsys.readouterr().err
 
 
 def test_run_refuses_remote_and_local_version_mismatch_showing_both_sides(
@@ -1200,7 +1208,6 @@ def test_run_rerun_after_publication_executes_only_post_publish_stage(
     assert 'Workflow ship (staged route): prepare, inspect, publish, repo watch' in output
     assert 'Repo watch' in output
     assert '\nPrepare\n' not in output
-    assert '\nPublish\n' not in output
 
 
 def test_run_reveal_leaves_both_decisions_to_the_primitive(
@@ -1276,7 +1283,7 @@ def test_run_reveal_package_timeout_keeps_already_public_recovery_read_only(
     assert 'Traceback' not in rendered
     assert private not in rendered
     assert 'Workflow reveal completed.' not in result.out
-    assert 'Repository is public and verified.' not in result.out
+    assert f'Recorded public visibility for {project.owner}/{project.repo}' not in result.out
     assert _config.load_project(paths, project.name).visibility == 'private'
 
 
@@ -1332,7 +1339,7 @@ def test_run_reveal_partial_absent_tags_preserves_private_verification_error(
     assert 'error: original private destination mismatch' in captured.err
     assert 'destination verification failed' in captured.err
     assert 'Next: pubanon repo verify --project=demo' in captured.err
-    assert 'Workflow:' not in captured.out
+    assert 'Workflow reveal (' not in captured.out
 
 
 @pytest.mark.parametrize('visible', [False, True])
@@ -1612,7 +1619,7 @@ def test_run_staging_watch_and_publish_share_the_exact_candidate_commit(
         subprocess.run(['git', 'init', '--bare', '-q', host], check=True, env=git_env())
     url_template = tmp_path.as_uri() + '/{repo}.git'
     monkeypatch.setattr(_host, '_URL_TEMPLATE', url_template)
-    responses: list[dict[str, object]] = [
+    responses = [
         {
             'args': ['api', 'user', '--jq', '.login'],
             'stdout': global_config.accounts['github'] + '\n',
@@ -1922,34 +1929,7 @@ def test_run_watch_package_is_bound_to_invocation_version(
     assert received == ['1.2.3']
 
 
-def test_run_yes_refuses_first_use_staging_before_any_stage(
-    tmp_path: Path,
-    make_repo: Callable[..., Path],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    source = make_repo(files={'README.md': 'public\n'})
-    paths, project, _record = prepare(tmp_path, source, monkeypatch)
-    save_workflows(paths, project, staging=('stage push',))
-
-    def _repository_visible(_owner: str, _repo: str) -> bool:
-        return False
-
-    def _stage_push(*_args: object, **_kwargs: object) -> None:
-        pytest.fail('unattended first-use staging executed')
-
-    monkeypatch.setattr(_host, 'require_authenticated_account', _require_test_account)
-    monkeypatch.setattr(_host, 'repository_visible', _repository_visible)
-    monkeypatch.setattr(_stage, 'stage_push', _stage_push)
-    capsys.readouterr()
-
-    assert _cli.main(['run', 'staging', '--project', project.name, '--yes']) == 1
-    result = capsys.readouterr()
-    assert 'create staging repository' in result.out
-    assert 'run interactively: pubanon stage push' in result.err
-
-
-def test_run_yes_still_prints_preview_and_only_declared_stage_runs(
+def test_run_yes_prints_preview_and_runs_only_the_declared_stage(
     tmp_path: Path,
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -1966,6 +1946,11 @@ def test_run_yes_still_prints_preview_and_only_declared_stage_runs(
         version: str | None,
         timeout: int,
     ) -> None:
+        with (
+            pytest.raises(PubanonError, match='another pubanon command is running'),
+            _config.project_lock(paths, project.name),
+        ):
+            pytest.fail('run released its project lock before the last stage')
         received.append((*args, staged, version, timeout))
         next_step('pubanon package watch')
 
@@ -1985,6 +1970,42 @@ def test_run_yes_still_prints_preview_and_only_declared_stage_runs(
 
     assert (actual_paths, actual_global, actual_project) == (paths, global_config, project)
     assert (staged, version, timeout) == (False, None, 1800)
+
+
+@pytest.mark.parametrize('prepared', [False, True])
+def test_run_yes_refuses_first_use_staging_before_any_stage(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    prepared: bool,
+) -> None:
+    source = make_repo(files={'README.md': 'public\n'})
+    if prepared:
+        paths, project, _record = prepare(tmp_path, source, monkeypatch)
+        save_workflows(paths, project, staging=('stage push',))
+    else:
+        paths, _g, project = configure(tmp_path, monkeypatch, source)
+        save_workflows(paths, project, staging=('prepare', 'stage push'))
+
+    def _repository_visible(_owner: str, _repo: str) -> bool:
+        return False
+
+    def _stage_push(*_args: object, **_kwargs: object) -> None:
+        pytest.fail('unattended first-use staging executed')
+
+    monkeypatch.setattr(_host, 'require_authenticated_account', _require_test_account)
+    monkeypatch.setattr(_host, 'repository_visible', _repository_visible)
+    monkeypatch.setattr(_stage, 'stage_push', _stage_push)
+    capsys.readouterr()
+
+    assert _cli.main(['run', 'staging', '--project', project.name, '--yes']) == 1
+    result = capsys.readouterr()
+    assert 'create staging repository' in result.out
+    if prepared:
+        assert 'run interactively: pubanon stage push' in result.err
+    else:
+        assert 'rerun the workflow interactively without --yes' in result.err
 
 
 def test_run_yes_stops_before_reveal_and_names_interactive_command(

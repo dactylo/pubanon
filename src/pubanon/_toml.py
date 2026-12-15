@@ -10,11 +10,12 @@ _SURROGATE_MIN = 0xD800
 
 
 def decode_error_position(error: ValueError) -> str | None:
-    """Return a TOML decoding error's position as `line L, column C`.
+    """Extract a TOML error location without exposing private parser text.
 
-    Python 3.13 exposes the position only in the message's standard suffix.
-    The rest of the parser text can quote private content and is never
-    returned.
+    Python 3.13 reports positions in a standard message suffix.
+
+    Returns:
+        The position as `line L, column C`, or `None` if unavailable.
     """
     if position := _DECODE_POSITION.search(str(error)):
         return f'line {position[1]}, column {position[2]}'

@@ -188,11 +188,27 @@ class Paths(NamedTuple):
     registry: Path
 
     def project_data(self, name: str) -> Path:
-        """Return one project's private data directory."""
+        """Return one project's private data directory.
+
+        Args:
+            name: Project name valid as a single path component. This method
+                does not validate it.
+
+        Returns:
+            The project's private data directory.
+        """
         return self.data_dir / 'projects' / name
 
     def project_file(self, name: str) -> Path:
-        """Return one project's configuration file."""
+        """Return one project's configuration file.
+
+        Args:
+            name: Project name valid as a single path component. This method
+                does not validate it.
+
+        Returns:
+            The project's configuration file path.
+        """
         return self.config_dir / 'projects' / f'{name}.toml'
 
 
@@ -252,15 +268,15 @@ class ReleasePageSettings:
     Absent values remain unset until a page is prepared for publication.
 
     Attributes:
-        enabled: Whether tagged publications create a page; None means off.
+        enabled: Whether tagged publications create a page; `None` means off.
         title: One-line page title template.
         changelog: Repository-relative POSIX changelog path.
         notes: Page notes template.
-        draft: Whether pubanon creates each page as a draft; None means no.
+        draft: Whether pubanon creates each page as a draft; `None` means no.
         changelog_section: Whether notes without a template include the
-            version's changelog section; None means yes.
+            version's changelog section; `None` means yes.
         changelog_heading: Template describing version headings, with
-            `{version}` where the version goes; None uses the built-in rule.
+            `{version}` where the version goes; `None` uses the built-in rule.
     """
 
     enabled: bool | None = None
@@ -368,6 +384,8 @@ def _existing_ancestor(path: Path) -> tuple[Path, tuple[str, ...]]:
         try:
             path.stat()
         except FileNotFoundError:
+            if path.parent == path:
+                raise
             missing.append(path.name)
             path = path.parent
         else:
@@ -420,7 +438,11 @@ def _load_registry(path: Path) -> dict[str, str]:
         raise PubanonError('invalid project registry', **diagnostic)
     registry: dict[str, str] = {}
     for source, name in cast('dict[object, object]', data).items():
-        if not isinstance(source, str) or not isinstance(name, str):
+        if (
+            not isinstance(source, str)
+            or not Path(source).is_absolute()
+            or not isinstance(name, str)
+        ):
             raise PubanonError('invalid project registry', **diagnostic)
         registry[source] = name
     return registry
@@ -428,7 +450,7 @@ def _load_registry(path: Path) -> dict[str, str]:
 
 def _open_lock(path: Path) -> IO[bytes]:
     """Open a lock with owner-only POSIX permissions without exposing its private path."""
-    lock_file: IO[bytes] | None = None
+    lock_file = None
     try:
         try:
             path.parent.mkdir(mode=0o700)
@@ -481,7 +503,7 @@ def _require_exact_keys(data: Mapping[str, object], expected: frozenset[str], sc
     """Refuse missing and unknown configuration keys."""
     unknown = sorted(data.keys() - expected)
     if unknown:
-        raise PubanonError(f'unknown {scope} key: {", ".join(unknown)}')
+        raise PubanonError(f'unknown {scope} key: {escape(", ".join(unknown))}')
     missing = sorted(expected - data.keys())
     if missing:
         raise PubanonError(f'missing {scope} key: {", ".join(missing)}')
@@ -562,7 +584,7 @@ def _require_table(data: Mapping[str, object], key: str) -> dict[str, object]:
     """Return one required TOML table."""
     value = data[key]
     if not isinstance(value, dict):
-        raise PubanonError(f'{key} must be a table')
+        raise PubanonError(f'{escape(key)} must be a table')
     table: dict[str, object] = {}
     for table_key, item in cast('dict[object, object]', value).items():
         if not isinstance(table_key, str):
@@ -731,7 +753,9 @@ def _commit_message_from_mapping(data: Mapping[str, object], scope: str) -> Comm
     """Validate and return optional commit message templates."""
     unknown = sorted(data.keys() - _COMMIT_MESSAGE_KEYS)
     if unknown:
-        raise PubanonError(f'unknown commit_message key in the {scope}: {", ".join(unknown)}')
+        raise PubanonError(
+            f'unknown commit_message key in the {scope}: {escape(", ".join(unknown))}'
+        )
     values: dict[str, str] = {}
     for key, allowed in (
         ('tagged', _COMMIT_MESSAGE_TAGGED_FIELDS),
@@ -776,7 +800,7 @@ def _workflows_from_mapping(
         if not name:
             raise PubanonError('workflow name must be nonempty')
         workflow = _require_table(data, name)
-        _require_exact_keys(workflow, _WORKFLOW_KEYS, f'workflow {name}')
+        _require_exact_keys(workflow, _WORKFLOW_KEYS, f'workflow {escape(name)}')
         stages = _require_strings(workflow, 'stages')
         previous_index = -1
         seen: set[str] = set()
@@ -787,7 +811,7 @@ def _workflows_from_mapping(
                     fact=f'stages, in order: {", ".join(_WORKFLOW_STAGES)}',
                 )
             if stage in seen:
-                raise PubanonError(f'workflow {name} contains duplicate stage: {stage}')
+                raise PubanonError(f'workflow {escape(name)} contains duplicate stage: {stage}')
             stage_index = _WORKFLOW_STAGES.index(stage)
             if stage_index < previous_index:
                 raise PubanonError(
@@ -800,7 +824,7 @@ def _workflows_from_mapping(
     return workflows
 
 
-def _validate_workflows(value: object) -> Mapping[str, tuple[str, ...]]:
+def _validate_workflows(value: object) -> dict[str, tuple[str, ...]]:
     """Validate and return in-memory workflow stage declarations."""
     if not isinstance(value, Mapping):
         raise PubanonError('workflows must be a mapping')
@@ -820,8 +844,8 @@ def _validate_workflows(value: object) -> Mapping[str, tuple[str, ...]]:
 
 def _write_global_temporary(directory: Path, payload: bytes) -> Path:
     """Write and sync a unique global configuration temporary with owner-only POSIX permissions."""
-    descriptor: int | None = None
-    temporary: Path | None = None
+    descriptor = None
+    temporary = None
     try:
         descriptor, temporary_name = tempfile.mkstemp(
             prefix='.global-',
@@ -897,7 +921,7 @@ def changelog_sections_enabled(p: ProjectConfig) -> bool:
         p: Project configuration to inspect.
 
     Returns:
-        False only when `release_page.changelog_section` is explicitly false.
+        `False` only when `release_page.changelog_section` is explicitly false.
     """
     return p.release_page is None or p.release_page.changelog_section is not False
 
@@ -916,7 +940,13 @@ def check_publication_state_paths(
     """
     source = _resolve_path(project.source_path, 'cannot resolve project source')
     project_state = paths.project_data(project.name)
-    for name in ('publications', 'source-worktrees', 'rewrite', 'rewrite.toml'):
+    for name in (
+        'publications',
+        'source-worktrees',
+        'rewrite',
+        'rewrite.toml',
+        'withdrawals.toml',
+    ):
         directory = _resolve_path(project_state / name, 'cannot resolve publication state')
         if not _is_within(directory, source, 'cannot inspect publication state'):
             continue
@@ -1041,7 +1071,7 @@ def draft_release_pages(p: ProjectConfig) -> bool:
         p: Project configuration to inspect.
 
     Returns:
-        True only when `release_page.draft` is explicitly true.
+        `True` only when `release_page.draft` is explicitly true.
     """
     return p.release_page is not None and p.release_page.draft is True
 
@@ -1056,7 +1086,7 @@ def fingerprint(g: GlobalConfig, p: ProjectConfig) -> str:
     Returns:
         Lowercase SHA-256 hexadecimal digest.
     """
-    projection: dict[str, object] = {
+    projection = {
         'ignored_directories': g.ignored_directories,
         'ignored_files': g.ignored_files,
         'accounts': dict(g.accounts),
@@ -1169,7 +1199,7 @@ def identity_rule_sources(
     Args:
         hits: Gate hits for the identity unit.
         g: Global configuration.
-        p: Project configuration, or None before a project is selected.
+        p: Project configuration, or `None` before a project is selected.
         derived: Private path terms active for this command.
 
     Returns:
@@ -1275,7 +1305,7 @@ def release_pages_enabled(p: ProjectConfig) -> bool:
         p: Project configuration to inspect.
 
     Returns:
-        True only when `release_page.enabled` is explicitly true.
+        `True` only when `release_page.enabled` is explicitly true.
     """
     return p.release_page is not None and p.release_page.enabled is True
 
@@ -1396,6 +1426,8 @@ def registry_remove(paths: Paths, name: str) -> bool:
     Raises:
         PubanonError: Registry setup, exclusive locking, reading, or saving
             fails.
+        KeyboardInterrupt: The registry write was interrupted before
+            replacement.
     """
     create_data_dirs(paths, None)
     with _exclusive_lock(paths.registry.with_name('registry.lock'), 'project registry is active'):
@@ -1506,8 +1538,8 @@ def same_source(a: Path, b: Path) -> bool:
         b: Second absolute path.
 
     Returns:
-        Whether the paths are equal or both exist and share filesystem
-        identity.
+        `True` for equal paths or confirmed filesystem identity. Missing paths
+        or inspection errors give `False` for unequal paths.
     """
     if a == b:
         return True
@@ -1545,6 +1577,8 @@ def registry_set(paths: Paths, source: Path, name: str) -> None:
 
     Raises:
         PubanonError: The source cannot be registered.
+        KeyboardInterrupt: The registry write was interrupted before
+            replacement.
     """
     lock_path = paths.registry.with_name('registry.lock')
     canonical_source = str(_resolve_path(source, 'cannot resolve registry source'))
@@ -1616,7 +1650,7 @@ def _release_page_from_mapping(data: Mapping[str, object]) -> ReleasePageSetting
     """Validate and return optional release page settings."""
     unknown = sorted(data.keys() - _RELEASE_PAGE_KEYS)
     if unknown:
-        raise PubanonError(f'unknown release_page key: {", ".join(unknown)}')
+        raise PubanonError(f'unknown release_page key: {escape(", ".join(unknown))}')
     enabled = _require_boolean(data, 'enabled') if 'enabled' in data else None
     draft = _require_boolean(data, 'draft') if 'draft' in data else None
     changelog_section = (
@@ -1675,9 +1709,7 @@ def _validate_release_page_settings(page: object) -> None:
         return
     if not isinstance(page, ReleasePageSettings):
         raise PubanonError('release_page must be a table')
-    data: dict[str, object] = {
-        'release_page': {key: value for key, value in vars(page).items() if value is not None}
-    }
+    data = {'release_page': {key: value for key, value in vars(page).items() if value is not None}}
     _release_page_from_mapping(_require_table(data, 'release_page'))
 
 
@@ -1912,7 +1944,7 @@ def _require_terms(data: Mapping[str, object], key: str, *, require_one: bool) -
 
 def _validate_project_config(cfg: ProjectConfig, expected_name: str) -> None:
     """Validate one in-memory project configuration against the closed schema."""
-    data: dict[str, object] = {
+    data = {
         'allow': cfg.allow,
         'deny': cfg.deny,
         'extra_terms': cfg.extra_terms,
@@ -1979,7 +2011,7 @@ def _project_from_mapping(
     """Validate one project mapping against its file and requested name."""
     unknown = sorted(data.keys() - (_PROJECT_KEYS | _PROJECT_OPTIONAL_KEYS))
     if unknown:
-        raise PubanonError(f'unknown project configuration key: {", ".join(unknown)}')
+        raise PubanonError(f'unknown project configuration key: {escape(", ".join(unknown))}')
     missing = sorted(_PROJECT_KEYS - data.keys())
     if missing:
         raise PubanonError(f'missing project configuration key: {", ".join(missing)}')
@@ -2136,9 +2168,11 @@ def save_global(paths: Paths, cfg: GlobalConfig, original: bytes | None) -> None
         original: Original file bytes, or `None` when the file was missing.
 
     Raises:
-        PubanonError: The configuration is invalid, changed after it was read,
-            or cannot be saved. A post-replace failure reports that it may have
-            been saved.
+        PubanonError: Validation, the snapshot check or saving fails. An
+            interruption during replacement or a failure syncing the directory
+            can leave the new configuration in place.
+        KeyboardInterrupt: Writing the temporary configuration was interrupted
+            before replacement.
     """
     config = global_from_mapping(global_mapping(cfg))
     content = (
@@ -2157,7 +2191,7 @@ def save_global(paths: Paths, cfg: GlobalConfig, original: bytes | None) -> None
     except UnicodeError as exc:
         raise PubanonError('invalid global configuration text') from exc
 
-    temporary: Path | None = None
+    temporary = None
     try:
         try:
             paths.config_dir.mkdir(mode=0o700, parents=True, exist_ok=True)
@@ -2200,7 +2234,10 @@ def save_project(paths: Paths, cfg: ProjectConfig) -> None:
         cfg: Project configuration to write.
 
     Raises:
-        PubanonError: The configuration is invalid or cannot be saved.
+        PubanonError: The configuration is invalid or saving fails. When the
+            error reports a possible save, the new file may be in place.
+        KeyboardInterrupt: The write was interrupted before replacing the
+            project file.
     """
     _validate_project_config(cfg, cfg.name)
     if cfg.settings is None:
@@ -2272,17 +2309,25 @@ def save_project(paths: Paths, cfg: ProjectConfig) -> None:
         raise PubanonError('cannot save project configuration') from exc
 
 
-def install_project(paths: Paths, project: ProjectConfig) -> None:
+def install_project(
+    paths: Paths, project: ProjectConfig, *, save_recovery: str | None = None
+) -> None:
     """Reserve a source registration before saving its project configuration.
+
+    If saving the configuration fails, the source registration remains.
 
     Args:
         paths: Paths derived for this command.
         project: Project configuration to install while its project lock is
             held.
+        save_recovery: Recovery advice if saving fails after source
+            registration.
 
     Raises:
         PubanonError: The source cannot be reserved or the configuration cannot
             be saved.
+        KeyboardInterrupt: A registry or project write was interrupted before
+            replacing its file. A completed registration remains.
     """
     _validate_project_config(project, project.name)
     canonical_source = str(_resolve_path(project.source_path, 'cannot resolve registry source'))
@@ -2290,4 +2335,9 @@ def install_project(paths: Paths, project: ProjectConfig) -> None:
     lock_path = paths.registry.with_name('registry.lock')
     with _exclusive_lock(lock_path, 'project registry is active'):
         _set_registry_entry(paths, canonical_source, project.name)
-        save_project(paths, project)
+        try:
+            save_project(paths, project)
+        except PubanonError as error:
+            if save_recovery is not None:
+                error.recovery = save_recovery
+            raise

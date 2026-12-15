@@ -78,7 +78,7 @@ def oracle_tree(store: Path, snapshot: Snapshot) -> str:
             (raw_name, f'{entry.mode:o} blob '.encode() + oid + b'\t' + raw_name + b'\0')
         )
 
-    root_oid: bytes | None = None
+    root_oid = None
     for directory in sorted(
         contents,
         key=lambda item: item.count('/') + bool(item),

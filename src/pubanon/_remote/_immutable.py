@@ -67,7 +67,7 @@ def _note_untitled(tags: list[str]) -> None:
 
 
 def _prompt(setting: ImmutableReleases, count: int) -> tuple[str, str] | None:
-    """Return the status line and question, or None when nothing applies."""
+    """Return the status line and question, or `None` when nothing applies."""
     pages = counted(count, 'existing release page')
     if setting.enabled:
         if not count:
@@ -116,7 +116,7 @@ def _report(destination: Destination, sent: list[str]) -> str:
 def _apply(
     destination: Destination, setting: ImmutableReleases, pages: list[GitHubRelease]
 ) -> bool:
-    """Turn the setting on and convert pages; warn and return False on failure."""
+    """Turn the setting on and convert pages; warn and return `False` on failure."""
     sent: list[str] = []
     try:
         if not setting.enabled:
@@ -139,18 +139,21 @@ def _apply(
 def offer(p: ProjectConfig, destination: Destination) -> None:
     """Ask once whether to turn on immutable releases and convert existing pages.
 
-    Ask only when the project has release pages enabled or the repository has a
-    page, and either the setting is off and not enforced by the owner or some
-    non-draft page with a title is still mutable. Pages without a title stay
-    mutable, because giving one a title would change it.
+    Ask only if release pages are enabled or the repository has a page.
+    Never ask when the owner enforces an off setting. If the setting is already
+    on, offer conversion only for mutable, published pages with a title. Drafts
+    and untitled pages stay as they are.
+
+    Read, prompt and conversion failures can produce warnings and a normal
+    return. A setting change or earlier conversions can remain in effect.
 
     Args:
         p: Project configuration of the revealed repository.
         destination: Verified final repository and its configured account.
 
     Raises:
-        OperationCanceled: Ctrl-C at the question or during the changes; the
-            message states what is known to have changed.
+        OperationCanceled: The operator interrupts the initial read, prompt or
+            changes.
     """
     try:
         pages = _host.all_releases(destination)

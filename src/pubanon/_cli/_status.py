@@ -13,8 +13,8 @@ from pubanon import (
 )
 from pubanon._cli import _context
 from pubanon._errors import ObservationTimeoutError, PubanonError
-from pubanon._remote import _host, _publish
-from pubanon._snapshots import _candidate, _inspection, _records, _store, _verification
+from pubanon._remote import _host, _publish, _stage
+from pubanon._snapshots import _candidate, _inspection, _records, _reports, _store, _verification
 from pubanon._terminal import (
     display_path,
     display_time,
@@ -23,6 +23,7 @@ from pubanon._terminal import (
     heading,
     next_step,
     project_command,
+    render_fields,
     style,
     verbose_enabled,
 )
@@ -90,8 +91,8 @@ def _next_action(
     comparison: str | None,
     *,
     source_available: bool,
-) -> str:
-    """Select recovery before preparation or inspection in established priority order."""
+) -> str | None:
+    """Select recovery or preparation in priority order, or `None` for a ready snapshot."""
     if _candidate.outcome_unknown(record):
         return 'pubanon publish --resolve'
     if comparison in _REMOTE_RECOVERY:
@@ -99,18 +100,18 @@ def _next_action(
     if record is None:
         return 'pubanon prepare'
     if causes:
-        if record.replaces is None:
-            action = _ordinary_reprepare_advice(ctx, record)
-        elif source_available:
-            action = _verification.reprepare_advice(record, project=ctx.project.name)
-        else:
-            action = 'pubanon discard && pubanon prepare'
-        return action
+        return (
+            _ordinary_reprepare_advice(ctx, record)
+            if record.replaces is None
+            else _verification.reprepare_advice(
+                record, project=ctx.project.name, source_available=source_available
+            )
+        )
     if _records.rewrite_incomplete(ctx.paths, ctx.project.name, record):
         return project_command(
             ctx.project.name, 'prepare', f'--project={ctx.project.name}', '--continue'
         )
-    return 'pubanon inspect'
+    return None
 
 
 def _publication_status(
@@ -202,50 +203,10 @@ def _replacement_summary(record: _records.CandidateRecord) -> str:
     )
 
 
-def _selector_text(name: str) -> str:
-    """Name a source ref as a branch, a tag, or a full ref, escaped."""
-    for prefix, kind in (('refs/heads/', 'branch'), ('refs/tags/', 'tag')):
-        if name.startswith(prefix):
-            return f'source {kind} {escape(name.removeprefix(prefix))}'
-    return f'source ref {escape(name)}'
-
-
-def _snapshot_provenance(
-    ctx: _context.ProjectContext,
-    record: _records.CandidateRecord,
-    *,
-    source_changed: bool,
+def _replacement_status(
+    paths: _config.Paths, name: str, record: _records.CandidateRecord
 ) -> list[str]:
-    """Render full identifiers and source coordinates for verbose snapshot status."""
-    selector = escape(record.pinned.selector_name or record.pinned.commit)
-    if (
-        record.pinned.selector_kind == 'ref'
-        and record.pinned.selector_name is not None
-        and not source_changed
-    ):
-        selector += ' (unchanged since preparation)'
-    lines = [
-        terminal_field('Operation', 'replacement' if record.replaces is not None else 'new'),
-        terminal_field('Snapshot commit', record.commit),
-        terminal_field('Source commit', record.pinned.commit),
-        terminal_field('Source repository', display_path(ctx.project.source_path)),
-        terminal_field(
-            'Local store',
-            display_path(_store.candidate_store_path(ctx.paths, ctx.project.name)),
-        ),
-        terminal_field('Source selector', selector),
-    ]
-    if record.tip is not None and record.tip != record.commit:
-        lines.append(terminal_field('Final snapshot ID', record.tip))
-    return lines
-
-
-def rewrite_status(paths: _config.Paths, name: str, record: _records.CandidateRecord) -> list[str]:
-    """Summarize replacement preparation and actionable incomplete progress.
-
-    Raises:
-        PubanonError: Saved rewrite progress is unreadable or invalid.
-    """
+    """Report replay scope, progress and any outstanding conflict decisions."""
     progress = _records.load_rewrite(paths, name)
     label = ', '.join(tag for tag, oid in record.prestate_tags.items() if oid == record.replaces)
     selected = label or (record.replaces or record.commit)[:12]
@@ -263,9 +224,7 @@ def rewrite_status(paths: _config.Paths, name: str, record: _records.CandidateRe
             details.append(terminal_field('Resulting tip', record.tip))
         return details
     if record.tip is not None:
-        details.append(
-            style('Replacement preparation completed; local cleanup is pending.', 'warning')
-        )
+        details.append(style('Replay is complete. Final verification is pending.', 'warning'))
     elif progress is None:
         details.append(
             style('Replacement initialization incomplete; saved snapshot is available.', 'warning')
@@ -306,10 +265,75 @@ def rewrite_status(paths: _config.Paths, name: str, record: _records.CandidateRe
     return details
 
 
+def _selector_text(name: str) -> str:
+    """Name a source ref as a branch, a tag, or a full ref, escaped."""
+    for prefix, kind in (('refs/heads/', 'branch'), ('refs/tags/', 'tag')):
+        if name.startswith(prefix):
+            return f'source {kind} {escape(name.removeprefix(prefix))}'
+    return f'source ref {escape(name)}'
+
+
+def _snapshot_provenance(
+    ctx: _context.ProjectContext,
+    record: _records.CandidateRecord,
+    *,
+    source_changed: bool,
+) -> list[str]:
+    """Render full identifiers and source coordinates for verbose snapshot status."""
+    selector = escape(record.pinned.selector_name or record.pinned.commit)
+    if (
+        record.pinned.selector_kind == 'ref'
+        and record.pinned.selector_name is not None
+        and not source_changed
+    ):
+        selector += ' (unchanged since preparation)'
+    lines = [
+        terminal_field('Operation', _reports.snapshot_operation(record)),
+        terminal_field('Snapshot commit', record.commit),
+        terminal_field('Source commit', record.pinned.commit),
+        terminal_field('Source repository', display_path(ctx.project.source_path)),
+        terminal_field(
+            'Local store',
+            display_path(_store.candidate_store_path(ctx.paths, ctx.project.name)),
+        ),
+        terminal_field('Source selector', selector),
+    ]
+    if record.tip is not None and record.tip != record.commit:
+        lines.append(terminal_field('Final snapshot ID', record.tip))
+    return lines
+
+
+def rewrite_status(paths: _config.Paths, name: str, record: _records.CandidateRecord) -> list[str]:
+    """Summarize replacement preparation and actionable incomplete progress.
+
+    Raises:
+        PubanonError: Saved rewrite progress or withdrawal history is
+            unreadable or invalid.
+    """
+    if record.replace_scope == 'withdraw':
+        summary, rows = _reports.withdrawal_report(paths, name, record)
+        return [summary, render_fields(rows)]
+    return _replacement_status(paths, name, record)
+
+
+def _retained_rewrite_status(
+    paths: _config.Paths, name: str, record: _records.CandidateRecord
+) -> list[str]:
+    """Describe retained changes even when the withdrawal's advisory history is unavailable."""
+    if record.replace_scope == 'withdraw':
+        try:
+            return rewrite_status(paths, name, record)
+        except PubanonError as exc:
+            return [style(f'Withdrawal details unavailable: {escape(str(exc))}', 'warning')]
+    if record.replaces is not None and record.state != _records.STATE_UNKNOWN_OUTCOME:
+        return _replacement_status(paths, name, record)
+    return []
+
+
 def _status_candidate(
     ctx: _context.ProjectContext,
     record: _records.CandidateRecord | None,
-) -> tuple[list[str], list[str], bool, bool]:
+) -> tuple[list[str], list[str], bool]:
     """Report snapshot recovery before considering publication or remote status."""
     paths, name = ctx.paths, ctx.project.name
     details: list[str] = []
@@ -332,8 +356,7 @@ def _status_candidate(
             else 'Prepared snapshot'
         )
         details.extend([style(title, 'warning')] if title != 'Prepared snapshot' else [])
-        if record.replaces is not None and record.state != _records.STATE_UNKNOWN_OUTCOME:
-            details.extend(rewrite_status(paths, name, record))
+        details.extend(_retained_rewrite_status(paths, name, record))
         if record.pinned.selector_kind == 'ref' and record.pinned.selector_name is not None:
             current = _run.run_git(
                 ['rev-parse', '--verify', record.pinned.selector_name],
@@ -366,11 +389,15 @@ def _status_candidate(
                 )
             )
         details.extend(causes)
-    return details, causes, source_changed, source_available
+    return details, causes, source_available
 
 
 def command_status(args: argparse.Namespace) -> None:
     """Report local snapshot, invalidation, and optional remote state.
+
+    Args:
+        args: Parsed `status` options. `project` selects the registration and
+            `remote` requests a comparison with GitHub.
 
     Raises:
         PubanonError: Configuration or local state is unreadable, or requested
@@ -381,13 +408,13 @@ def command_status(args: argparse.Namespace) -> None:
     with _config.project_lock(paths, name):
         ctx = _context.load_context(paths, name)
         record = _records.load_candidate(paths, name)
-        details, causes, _source_changed, source_available = _status_candidate(ctx, record)
+        details, causes, source_available = _status_candidate(ctx, record)
         if args.remote:
             _context.require_advisory_store(paths, name)
         main, tags = _candidate.published_refs(ctx.paths, ctx.project.name)
         verified_against_host = False
         destination = None
-        comparison: str | None = None
+        comparison = None
         if args.remote:
             destination = _host.verify_destination(ctx.paths, ctx.global_config, ctx.project)
             remote = _host.ls_remote(destination, paths, name)
@@ -400,19 +427,33 @@ def command_status(args: argparse.Namespace) -> None:
         published = _publication_status(
             ctx, main, tags, destination if verified_against_host else None
         )
+        staged = record is not None and _stage.snapshot_staged(paths, ctx.project, record)
         action = _next_action(ctx, record, causes, comparison, source_available=source_available)
+        if action is None:
+            action = (
+                _stage.candidate_next_action(ctx.paths, ctx.global_config, ctx.project, record)
+                if staged
+                else 'pubanon inspect'
+            )
         copies = _inspection.inspection_paths(paths, name)
-        heading(f'Project {escape(name)} ({escape(ctx.project.publication_route)} route)')
-        fields(
-            [
+        rows = [
+            (
+                'Prepared',
+                (_reports.snapshot_tags(record) or 'untagged') if record is not None else 'none',
+            )
+        ]
+        if staged:
+            checked = ctx.project.required_checks or ctx.project.ci_workflow
+            rows.append(
                 (
-                    'Prepared',
-                    escape(record.tag_intent or 'untagged') if record is not None else 'none',
-                ),
-                *published,
-                ('Review copies', str(len(copies))),
-            ]
-        )
+                    'Staged',
+                    'the prepared snapshot; status does not check staging CI'
+                    if checked
+                    else 'the prepared snapshot',
+                )
+            )
+        heading(f'Project {escape(name)} ({escape(ctx.project.publication_route)} route)')
+        fields([*rows, *published, ('Review copies', str(len(copies)))])
         if details:
             print('\n'.join(details))
         if verbose_enabled() and copies:

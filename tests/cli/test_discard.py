@@ -14,7 +14,7 @@ from pubanon import (
 from pubanon._cli import _arguments
 from pubanon._snapshots import _candidate, _inspection, _records, _source, _store, _verification
 from pubanon._terminal import escape
-from tests._cli import prepare
+from tests._cli import PublishedLine, prepare
 from tests._setup import configure
 from tests.cli.test_prepare import replacement_context
 
@@ -38,6 +38,23 @@ def test_discard_copy_failure_keeps_record_for_retry(
     assert _cli.main(['discard', '--project', project.name]) == 0
     assert not inspection.exists()
     assert _records.load_candidate(paths, project.name) is None
+
+
+def test_discard_prints_that_pages_may_already_be_gone(
+    published_line: Callable[..., PublishedLine],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    assert line.prepare('--withdraw-after', 'v3.2.0') == 0
+    capsys.readouterr()
+    assert _cli.main(['discard', '--project', line.project.name]) == 0
+    output = capsys.readouterr().out
+    warning = output.split('Discarded the prepared snapshot.')[0]
+    assert 'may have deleted' in warning
+    assert 'release pages' in warning
+    assert 'cannot be undone' in warning
+    assert 'tags stay on GitHub until a withdrawal is published' in warning
+    assert 'prepare --withdraw-after' in warning
 
 
 @pytest.mark.skipif(os.name != 'nt', reason='requires native Windows path aliases')

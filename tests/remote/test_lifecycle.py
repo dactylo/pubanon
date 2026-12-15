@@ -358,7 +358,7 @@ def _reveal_with_unreadable_remote(
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> tuple[Paths, GlobalConfig, ProjectConfig]:
-    paths, global_config, project, destination, commit = _published_fixture(tmp_path, make_repo)
+    paths, global_config, project, destination, _commit = _published_fixture(tmp_path, make_repo)
     _config.save_project(paths, project)
     monkeypatch.setattr(_host, '_URL_TEMPLATE', destination.url)
     _responses(
@@ -372,8 +372,8 @@ def _reveal_with_unreadable_remote(
         ],
     )
 
-    def _verified(*_args: object, **_kwargs: object) -> tuple[str, str]:
-        return commit, ''
+    def _verified(*_args: object, **_kwargs: object) -> str:
+        return ''
 
     def _disabled(*_args: object, **_kwargs: object) -> _host.RemoteRefs:
         raise PubanonError(
@@ -656,6 +656,34 @@ def test_repo_create_failed_post_reports_unknown_outcome_and_present_retry(
     assert not (paths.config_dir / 'projects' / f'{project.name}.toml').exists()
 
 
+@pytest.mark.parametrize('operation', ['create_repository', 'verify_destination'])
+@pytest.mark.parametrize('interrupt', [KeyboardInterrupt, OperationCanceled])
+def test_repo_create_interruption_explains_what_to_retry(
+    fake_gh: Path,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    operation: str,
+    interrupt: type[KeyboardInterrupt | OperationCanceled],
+) -> None:
+    paths, global_config, project = _configs(tmp_path)
+    _responses(fake_gh, _success_responses())
+
+    def _interrupt(*_args: object, **_kwargs: object) -> None:
+        raise interrupt('Canceled.')
+
+    monkeypatch.setattr(_host, operation, _interrupt)
+    with pytest.raises((OperationCanceled, KeyboardInterrupt)) as caught:
+        _lifecycle.repo_create(paths, global_config, project, yes=True)
+    error = caught.value
+    assert isinstance(error, OperationCanceled)
+    assert error.recovery == 'pubanon repo create'
+    if operation == 'create_repository':
+        assert 'may already exist' in error.render()
+    else:
+        assert 'was created' in error.render()
+        assert 'verification' in error.render()
+
+
 def test_repo_create_preserves_post_create_diagnostic(
     fake_gh: Path, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -754,27 +782,6 @@ def test_repo_create_routes_account_requirement_with_configuration_authority(
     assert requirements == [('anonymous-account', 'configuration')]
 
 
-def test_repo_create_yes_does_not_prompt(
-    fake_gh: Path,
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths, global_config, project = _configs(tmp_path)
-    remote = tmp_path / 'host.git'
-    subprocess.run(['git', 'init', '--bare', '-q', remote], check=True, env=git_env())
-    monkeypatch.setattr(_host, '_URL_TEMPLATE', remote.as_uri())
-
-    def _unexpected_prompt(_prompt: str) -> str:
-        pytest.fail('repo create --yes requested confirmation')
-
-    monkeypatch.setattr('builtins.input', _unexpected_prompt)
-    _responses(fake_gh, _success_responses())
-
-    _lifecycle.repo_create(paths, global_config, project, yes=True)
-
-    assert _CREATE_ARGS in gh_calls(tmp_path)
-
-
 def test_reveal_ci_workflow_failure_retains_private_visibility_and_configuration(
     fake_gh: Path,
     tmp_path: Path,
@@ -815,7 +822,7 @@ def test_reveal_convergence_reports_a_failure_that_is_not_a_read_at_once(
         fact='published refs changed after the visibility flip',
         recovery='fix the reported drift, then rerun pubanon repo reveal',
     )
-    results: list[PubanonError | str] = [drift, 'release-commit']
+    results = [drift, 'release-commit']
     if waited:
         results.insert(0, _post_flip_unread())
     clock, saved = _scripted_post_flip(monkeypatch, results)
@@ -1128,6 +1135,11 @@ def test_repo_create_routes_after_verifying_new_or_existing_empty_repository(
     make_repo: Callable[..., Path],
     case: tuple[str | None, str, bool],
 ) -> None:
+    def _unexpected_prompt(_prompt: str) -> str:
+        pytest.fail('repo create --yes requested confirmation')
+
+    monkeypatch.setattr('builtins.input', _unexpected_prompt)
+
     candidate_state, next_action, existing = case
     paths, global_config, project = _configs(tmp_path)
     settings = Settings(
@@ -1236,15 +1248,14 @@ def test_reveal_acceptance_is_not_saved_when_a_later_step_stops(
     assert project.settings is not None
     _config.save_project(paths, project)
     responses = _disclosure_responses()
-    if stage == 'actions':
-        responses = []
-    elif stage in {'inventory', 'caches'}:
-        resource = 'artifacts' if stage == 'inventory' else 'caches'
-        responses = [
-            response
-            for response in responses
-            if f'/actions/{resource}?' not in str(response['args'])
-        ]
+    resource = {'actions': 'runs', 'inventory': 'artifacts', 'caches': 'caches'}.get(stage)
+    failed_args = None
+    if resource is not None:
+        failed = next(
+            response for response in responses if f'/actions/{resource}?' in str(response['args'])
+        )
+        failed_args = failed['args']
+        failed.update(returncode=1, stdout='', stderr='injected disclosure request failure')
     _responses(
         fake_gh,
         [
@@ -1281,7 +1292,10 @@ def test_reveal_acceptance_is_not_saved_when_a_later_step_stops(
     if stage == 'save':
         assert str(exc_info.value) == 'cannot write complete disclosure list'
     assert _config.load_project(paths, project.name) == project
-    assert _SET_VISIBILITY_ARGS not in gh_calls(fake_gh.parent)
+    calls = gh_calls(fake_gh.parent)
+    if failed_args is not None:
+        assert failed_args in calls
+    assert _SET_VISIBILITY_ARGS not in calls
 
 
 @pytest.mark.slow
@@ -1476,6 +1490,7 @@ def test_reveal_convergence_tail_runs_the_same_ordered_steps(
     capsys: pytest.CaptureFixture[str],
 ) -> None:
     paths, global_config, project = _configs(tmp_path)
+    commit = 'a' * 40
     steps: list[str] = []
 
     def _verify(
@@ -1484,7 +1499,7 @@ def test_reveal_convergence_tail_runs_the_same_ordered_steps(
         _p: ProjectConfig,
     ) -> str:
         steps.append('verify public remote')
-        return 'release-commit'
+        return commit
 
     def _save(_paths: Paths, public_project: ProjectConfig) -> None:
         assert public_project == replace(project, visibility='public')
@@ -1502,11 +1517,10 @@ def test_reveal_convergence_tail_runs_the_same_ordered_steps(
         if host_changed
         else 'Recorded public visibility for anonymous-account/public-repo'
     ) in output
-    assert 'earlier Actions history and logs are now public' not in output
-    assert 'verified commit release-commit' not in output
+    assert commit not in output
     with verbose_context(enabled=True):
         _CONVERGE_PUBLIC(paths, global_config, project, host_changed=host_changed)
-    assert 'Verified commit: release-commit' in capsys.readouterr().out
+    assert f'Verified commit: {commit}' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize(
@@ -1765,13 +1779,11 @@ def test_reveal_fresh_flips_once_then_verifies_and_records_public_intent(
     assert last_runs_read < calls.index(_SET_VISIBILITY_ARGS)
     assert convergence_calls == [True]
     output = re.sub(r': +', ': ', capsys.readouterr().out)
-    assert 'earlier Actions history and logs are now public' not in output
     assert output.startswith('Make anonymous-account/public-repo public\n')
     assert 'Published history:' in output
     assert 'Not checked:' in output
     assert 'Made anonymous-account/public-repo public.' in output
-    assert 'Repository is public and verified.' not in output
-    assert f'verified commit {commit}' not in output
+    assert commit not in output
     assert 'Next:' not in output
 
 
@@ -1854,7 +1866,7 @@ def test_reveal_interrupted_after_the_visibility_change_says_it_may_be_public(
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    paths, global_config, project, destination, commit = _published_fixture(tmp_path, make_repo)
+    paths, global_config, project, destination, _commit = _published_fixture(tmp_path, make_repo)
     _config.save_project(paths, project)
     monkeypatch.setattr(_host, '_URL_TEMPLATE', destination.url)
     _responses(
@@ -1866,8 +1878,8 @@ def test_reveal_interrupted_after_the_visibility_change_says_it_may_be_public(
         ],
     )
 
-    def _verified(*_args: object, **_kwargs: object) -> tuple[str, str]:
-        return commit, ''
+    def _verified(*_args: object, **_kwargs: object) -> str:
+        return ''
 
     def _interrupt(*_args: object, **_kwargs: object) -> None:
         raise KeyboardInterrupt
@@ -1881,7 +1893,7 @@ def test_reveal_interrupted_after_the_visibility_change_says_it_may_be_public(
     rendered = str(error.value)
     assert 'Interrupted' in rendered
     assert 'repository may already be public' in rendered
-    assert 'pubanon repo reveal' in rendered
+    assert 'pubanon repo reveal' in (error.value.recovery or '')
     assert _config.load_project(paths, project.name).visibility == 'private'
 
 
@@ -1953,8 +1965,7 @@ def test_reveal_package_timeout_refuses_without_visibility_mutation(
     assert _SET_VISIBILITY_ARGS not in gh_calls(tmp_path)
     assert _config.load_project(paths, project.name).visibility == 'private'
     output = re.sub(r': +', ': ', capsys.readouterr().out)
-    assert 'Repository is public and verified.' not in output
-    assert 'local configuration now records public visibility' not in output
+    assert f'Made {project.owner}/{project.repo} public.' not in output
 
 
 @pytest.mark.slow
@@ -2017,40 +2028,172 @@ def test_reveal_patch_failure_reports_unknown_outcome_then_resumes_without_patch
     assert _config.load_project(paths, project.name).visibility == 'public'
 
 
-@pytest.mark.slow
-def test_reveal_post_flip_branch_drift_is_reported_and_keeps_private_intent(
+def test_reveal_public_config_private_host_refuses_repo_verify_recovery(
+    fake_gh: Path,
+    tmp_path: Path,
+) -> None:
+    paths, global_config, project = _configs(tmp_path)
+    project = replace(project, visibility='public')
+    _config.save_project(paths, project)
+    _responses(
+        fake_gh,
+        [
+            {'args': _ACCOUNT_ARGS, 'stdout': 'anonymous-account\n'},
+            _repository_response('private'),
+        ],
+    )
+
+    with pytest.raises(PubanonError) as exc_info:
+        _lifecycle.reveal(paths, global_config, project)
+
+    assert str(exc_info.value) == (
+        'declared visibility is public but the final repository is private'
+    )
+    assert exc_info.value.recovery is not None
+    assert 'make the repository public' in exc_info.value.recovery
+    assert 'visibility = "private"' in exc_info.value.recovery
+    assert (
+        escape((paths.config_dir / 'projects' / f'{project.name}.toml').as_posix())
+        in exc_info.value.recovery
+    )
+    assert 'pubanon repo verify' not in exc_info.value.recovery
+    assert gh_calls(tmp_path) == [_ACCOUNT_ARGS, _REPOSITORY_ARGS]
+
+
+@pytest.mark.parametrize('verbose', [False, True])
+def test_reveal_public_config_public_host_is_idempotent(
+    verbose: bool,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths, global_config, project, destination, commit = _published_fixture(
+        fake_gh.parent,
+        make_repo,
+    )
+    project = replace(project, visibility='public')
+    assert project.settings is not None
+    _config.save_project(paths, project)
+    monkeypatch.setattr(_host, '_URL_TEMPLATE', destination.url)
+    _responses(
+        fake_gh,
+        [
+            {'args': _ACCOUNT_ARGS, 'stdout': 'anonymous-account\n'},
+            _repository_response('public', once=True),
+            _repository_response('public'),
+            _settings_response(project.settings),
+        ],
+    )
+
+    offers: list[str] = []
+
+    def _offer(_project: ProjectConfig, destination: _host.Destination) -> None:
+        offers.append(destination.repo)
+
+    monkeypatch.setattr(_immutable, 'offer', _offer)
+
+    with verbose_context(enabled=verbose):
+        _lifecycle.reveal(paths, global_config, project)
+
+    assert offers == []
+
+    assert _SET_VISIBILITY_ARGS not in gh_calls(fake_gh.parent)
+    output = re.sub(r': +', ': ', capsys.readouterr().out)
+    assert 'anonymous-account/public-repo is already public' in output
+    assert 'Verified now: public visibility' in output
+    assert 'published branches and tags' in output
+    assert 'repository settings' in output
+    if verbose:
+        assert f'Verified commit: {commit}' in output
+    else:
+        assert commit not in output
+    assert 'Next: pubanon audit --remote' in output
+    assert output.index('Next:') > output.index('Verified now:')
+
+
+def test_reveal_read_failure_right_after_the_flip_says_github_may_still_be_applying_it(
     fake_gh: Path,
     tmp_path: Path,
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, global_config, project = _reveal_with_unreadable_remote(
+        fake_gh, tmp_path, make_repo, monkeypatch
+    )
+    clock = _PostFlipClock(oversleep=175.0)
+    monkeypatch.setattr(_lifecycle, '_monotonic', clock.monotonic)
+    monkeypatch.setattr(_lifecycle, '_sleep', clock.sleep)
+
+    with pytest.raises(PubanonError) as error:
+        _lifecycle.reveal(paths, global_config, project)
+
+    rendered = str(error.value)
+    assert 'repository is now public' in rendered
+    assert 'GitHub may still be applying the change' in rendered
+    assert error.value.fact is not None
+    assert 'could not read the repository back' in error.value.fact
+    assert 'within 3 minutes' in error.value.fact
+    assert '  exit status 128: remote: Your repository is disabled.\n  fatal: 403' in (
+        error.value.fact or ''
+    )
+    assert error.value.recovery is not None
+    assert 'wait a minute' in error.value.recovery
+    assert 'pubanon repo reveal' in error.value.recovery
+    assert clock.sleeps == [5]
+    assert _config.load_project(paths, project.name).visibility == 'private'
+
+
+@pytest.mark.slow
+@pytest.mark.parametrize('change', ['branch', 'settings', 'page'])
+def test_reveal_rechecks_after_confirmation_before_making_public(
+    fake_gh: Path,
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    change: str,
 ) -> None:
     term = 'private-canary'
     paths, global_config, project, destination, commit = _published_fixture(
         tmp_path,
         make_repo,
     )
+    project = replace(project, extra_terms=(term,))
     assert project.settings is not None
     _config.save_project(paths, project)
     monkeypatch.setattr(_host, '_URL_TEMPLATE', destination.url)
-    pre_settings = _settings_response(project.settings)
-    pre_settings['once'] = True
+    settings = project.settings
     _responses(
         fake_gh,
         [
             {'args': _ACCOUNT_ARGS, 'stdout': 'anonymous-account\n'},
-            _repository_response('private', once=True),
-            _repository_response('private', once=True),
-            pre_settings,
+            _repository_response('private'),
+            _settings_response(settings),
             *_disclosure_responses(),
-            {'args': _SET_VISIBILITY_ARGS},
-            _repository_response('public'),
         ],
     )
 
     def _accept(prompt: str) -> str:
         assert prompt == 'Make it public? [y/n] '
-        host = tmp_path / 'host.git'
-        git_bytes(host, 'update-ref', f'refs/heads/{term}', commit)
+        if change == 'branch':
+            git_bytes(tmp_path / 'host.git', 'update-ref', f'refs/heads/{term}', commit)
+        elif change == 'settings':
+            _responses(
+                fake_gh,
+                [
+                    _settings_response(replace(settings, default_branch='trunk')),
+                    *_disclosure_responses(),
+                ],
+            )
+        else:
+            page = _host.GitHubRelease(
+                'v1.0.0', 'Release', term, 'url', draft=True, prerelease=False
+            )
+
+            def _pages(_dest: _host.Destination) -> tuple[_host.GitHubRelease, ...]:
+                return (page,)
+
+            monkeypatch.setattr(_host, 'all_releases', _pages)
         return 'y'
 
     monkeypatch.setattr('builtins.input', _accept)
@@ -2059,11 +2202,14 @@ def test_reveal_post_flip_branch_drift_is_reported_and_keeps_private_intent(
         _lifecycle.reveal(paths, global_config, project)
 
     rendered = exc_info.value.render()
-    assert 'repository is now public' in rendered
-    assert 'post-flip verification failed' in rendered
-    assert term in rendered
+    if change == 'branch':
+        assert term in rendered
+    elif change == 'settings':
+        assert 'settings do not match' in rendered
+    else:
+        assert 'release pages are blocked' in rendered
     assert _config.load_project(paths, project.name).visibility == 'private'
-    assert gh_calls(tmp_path).count(_SET_VISIBILITY_ARGS) == 1
+    assert _SET_VISIBILITY_ARGS not in gh_calls(tmp_path)
 
 
 @pytest.mark.slow
@@ -2088,6 +2234,7 @@ def test_reveal_post_flip_settings_drift_resumes_without_second_patch(
             {'args': _ACCOUNT_ARGS, 'stdout': 'anonymous-account\n'},
             _repository_response('private', once=True),
             _repository_response('private', once=True),
+            pre_settings,
             pre_settings,
             *_disclosure_responses(),
             {'args': _SET_VISIBILITY_ARGS},
@@ -2217,119 +2364,6 @@ def test_reveal_lists_newly_sensitive_anonymous_identity_and_decline_changes_not
     assert any('/actions/runs?' in ' '.join(call) for call in calls)
     assert not any('/actions/artifacts?' in ' '.join(call) for call in calls)
     assert _config.load_project(paths, project.name) == project
-
-
-def test_reveal_public_config_private_host_refuses_repo_verify_recovery(
-    fake_gh: Path,
-    tmp_path: Path,
-) -> None:
-    paths, global_config, project = _configs(tmp_path)
-    project = replace(project, visibility='public')
-    _config.save_project(paths, project)
-    _responses(
-        fake_gh,
-        [
-            {'args': _ACCOUNT_ARGS, 'stdout': 'anonymous-account\n'},
-            _repository_response('private'),
-        ],
-    )
-
-    with pytest.raises(PubanonError) as exc_info:
-        _lifecycle.reveal(paths, global_config, project)
-
-    assert str(exc_info.value) == (
-        'declared visibility is public but the final repository is private'
-    )
-    assert exc_info.value.recovery is not None
-    assert 'make the repository public' in exc_info.value.recovery
-    assert 'visibility = "private"' in exc_info.value.recovery
-    assert (
-        escape((paths.config_dir / 'projects' / f'{project.name}.toml').as_posix())
-        in exc_info.value.recovery
-    )
-    assert 'pubanon repo verify' not in exc_info.value.recovery
-    assert gh_calls(tmp_path) == [_ACCOUNT_ARGS, _REPOSITORY_ARGS]
-
-
-def test_reveal_public_config_public_host_is_idempotent(
-    fake_gh: Path,
-    tmp_path: Path,
-    make_repo: Callable[..., Path],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    paths, global_config, project, destination, _commit = _published_fixture(
-        tmp_path,
-        make_repo,
-    )
-    project = replace(project, visibility='public')
-    assert project.settings is not None
-    _config.save_project(paths, project)
-    monkeypatch.setattr(_host, '_URL_TEMPLATE', destination.url)
-    _responses(
-        fake_gh,
-        [
-            {'args': _ACCOUNT_ARGS, 'stdout': 'anonymous-account\n'},
-            _repository_response('public', once=True),
-            _repository_response('public'),
-            _settings_response(project.settings),
-        ],
-    )
-
-    offers: list[str] = []
-
-    def _offer(_project: ProjectConfig, destination: _host.Destination) -> None:
-        offers.append(destination.repo)
-
-    monkeypatch.setattr(_immutable, 'offer', _offer)
-
-    _lifecycle.reveal(paths, global_config, project)
-
-    assert offers == []
-
-    assert _SET_VISIBILITY_ARGS not in gh_calls(tmp_path)
-    output = re.sub(r': +', ': ', capsys.readouterr().out)
-    assert 'anonymous-account/public-repo is already public' in output
-    assert 'Verified now: public visibility' in output
-    assert 'published branches and tags' in output
-    assert 'repository settings' in output
-    assert 'No local or host state was changed.' not in output
-    assert 'Repository is already public and verified.' not in output
-    assert 'Prior Actions history and logs are already public.' not in output
-    assert 'Next: pubanon audit --remote' in output
-    assert output.index('Next:') > output.index('Verified now:')
-
-
-def test_reveal_read_failure_right_after_the_flip_says_github_may_still_be_applying_it(
-    fake_gh: Path,
-    tmp_path: Path,
-    make_repo: Callable[..., Path],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths, global_config, project = _reveal_with_unreadable_remote(
-        fake_gh, tmp_path, make_repo, monkeypatch
-    )
-    clock = _PostFlipClock(oversleep=175.0)
-    monkeypatch.setattr(_lifecycle, '_monotonic', clock.monotonic)
-    monkeypatch.setattr(_lifecycle, '_sleep', clock.sleep)
-
-    with pytest.raises(PubanonError) as error:
-        _lifecycle.reveal(paths, global_config, project)
-
-    rendered = str(error.value)
-    assert 'repository is now public' in rendered
-    assert 'GitHub may still be applying the change' in rendered
-    assert error.value.fact is not None
-    assert 'could not read the repository back' in error.value.fact
-    assert 'within 3 minutes' in error.value.fact
-    assert '  exit status 128: remote: Your repository is disabled.\n  fatal: 403' in (
-        error.value.fact or ''
-    )
-    assert error.value.recovery is not None
-    assert 'wait a minute' in error.value.recovery
-    assert 'pubanon repo reveal' in error.value.recovery
-    assert clock.sleeps == [5]
-    assert _config.load_project(paths, project.name).visibility == 'private'
 
 
 def test_reveal_refuses_a_sensitive_draft_release_page(
@@ -2594,8 +2628,7 @@ def test_reveal_resumes_already_public_host_with_complete_read_only_verification
     assert 'content is already public' in output
     assert 'Recorded public visibility for anonymous-account/public-repo' in output
     assert 'already public' in output
-    assert 'earlier Actions history and logs are now public' not in output
-    assert f'verified commit {commit}' not in output
+    assert commit not in output
 
 
 def test_reveal_routes_account_requirement_with_configuration_authority(
@@ -2858,7 +2891,7 @@ def test_verify_before_flip_asks_about_hygiene_finding_from_any_published_commit
         [('Make these public with the repository? [y/n] ', 'y'), ('Make it public? [y/n] ', 'y')]
     )
 
-    assert _VERIFY_BEFORE_FLIP(paths, global_config, project, destination) == (commit, '')
+    assert _VERIFY_BEFORE_FLIP(paths, global_config, project, destination) == ''
 
     output = re.sub(r': +', ': ', capsys.readouterr().out)
     assert 'Published history: matches GitHub' in output
@@ -2883,7 +2916,7 @@ def test_verify_before_flip_gates_every_public_setting_before_disclosure_read(
     make_repo: Callable[..., Path],
 ) -> None:
     del fake_gh
-    term = 'private-canary'
+    term = 'private-canary' if field == 'description' else 'main'
     paths, global_config, project, destination, _commit = _published_fixture(
         tmp_path,
         make_repo,
@@ -2891,7 +2924,7 @@ def test_verify_before_flip_gates_every_public_setting_before_disclosure_read(
     global_config = replace(global_config, sensitive_terms=(term,))
     assert project.settings is not None
     settings = project.settings
-    value = f'{term} details' if field == 'description' else f'{term}-branch'
+    value = f'{term} details' if field == 'description' else 'main'
     project = replace(project, settings=replace(settings, **{field: value}))
 
     with pytest.raises(PubanonError) as exc_info:
@@ -2900,6 +2933,9 @@ def test_verify_before_flip_gates_every_public_setting_before_disclosure_read(
     rendered = exc_info.value.render()
     assert str(exc_info.value) == error
     assert term in rendered
+    if field == 'default_branch':
+        assert 'must be main' in rendered
+        assert 'content rule' in rendered
     assert gh_calls(tmp_path) == []
 
 
@@ -2959,7 +2995,7 @@ def test_verify_before_flip_observes_selected_package_release_once(
 
     monkeypatch.setattr('builtins.input', _accept)
 
-    assert _VERIFY_BEFORE_FLIP(paths, global_config, project, destination) == (commit, '')
+    assert _VERIFY_BEFORE_FLIP(paths, global_config, project, destination) == ''
 
     assert selections == [(paths, project.name, None)]
     assert check_calls == [((destination.owner, destination.repo), commit, package.release_checks)]
@@ -3122,7 +3158,7 @@ def test_verify_before_flip_refuses_incomplete_package_release(
         return '1.2.3', commit
 
     def _checks(
-        _destination: _host.Destination,
+        _coordinates: tuple[str, str],
         _commit: str,
         _names: tuple[str, ...],
     ) -> list[CheckVerdict]:
@@ -3432,7 +3468,7 @@ def test_reveal_reports_actions_log_matches_and_acts_on_the_choice(
                 )
             )
         else:
-            failure: BaseException = (
+            failure = (
                 KeyboardInterrupt()
                 if choice == 'delete then interrupt'
                 else PubanonError('invalid Actions cache response')
@@ -3463,7 +3499,7 @@ def test_reveal_reports_actions_log_matches_and_acts_on_the_choice(
     calls = gh_calls(tmp_path)
     assert 'Checking Actions logs: 1 run, 1 job.' in output
     assert 'Actions logs: 1 checked; findings listed below' in output
-    assert 'Sensitive terms in Actions logs: 1 term in 1 location' in output
+    assert 'Sensitive terms in Actions logs and metadata: 1 term in 1 location' in output
     assert 'private log line' not in output
     assert (delete_args in calls) is (choice != 'keep')
     assert (_SET_VISIBILITY_ARGS in calls) is (choice in {'keep', 'delete'})
@@ -3579,14 +3615,14 @@ def test_verify_before_flip_reports_escaped_unexpected_branch_at_refs_step(
     assert gh_calls(tmp_path) == []
 
 
-def test_verify_before_flip_returns_release_oid_and_reports_six_steps_in_order(
+def test_verify_before_flip_reports_six_steps_in_order(
     fake_gh: Path,
     tmp_path: Path,
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    paths, global_config, project, destination, commit = _published_fixture(
+    paths, global_config, project, destination, _commit = _published_fixture(
         tmp_path,
         make_repo,
     )
@@ -3603,7 +3639,7 @@ def test_verify_before_flip_returns_release_oid_and_reports_six_steps_in_order(
 
     result = _VERIFY_BEFORE_FLIP(paths, global_config, project, destination)
 
-    assert result == (commit, '')
+    assert result == ''
     output = re.sub(r': +', ': ', capsys.readouterr().out)
     reports = (
         'Published history: matches GitHub; no sensitive terms or identity problems',
@@ -3625,7 +3661,7 @@ def test_verify_before_flip_writes_complete_paginated_disclosure_owner_only(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    paths, global_config, project, destination, commit = _published_fixture(
+    paths, global_config, project, destination, _commit = _published_fixture(
         tmp_path,
         make_repo,
     )
@@ -3653,7 +3689,7 @@ def test_verify_before_flip_writes_complete_paginated_disclosure_owner_only(
     monkeypatch.setattr(_actions, 'check', _no_actions)
     monkeypatch.setattr(_actions, 'require_unchanged', _unchanged)
 
-    assert _VERIFY_BEFORE_FLIP(paths, global_config, project, destination) == (commit, '')
+    assert _VERIFY_BEFORE_FLIP(paths, global_config, project, destination) == ''
 
     disclosure_path = paths.data_dir / 'projects' / project.name / 'disclosure.json'
     payload = json.loads(disclosure_path.read_text(encoding='utf-8'))

@@ -5,6 +5,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 
+from pubanon._changelog import version_from_tag
 from pubanon._config import (
     GlobalConfig,
     Paths,
@@ -16,7 +17,7 @@ from pubanon._config import (
 )
 from pubanon._errors import PubanonError
 from pubanon._run import git_failure_fact, run_git
-from pubanon._snapshots import _audit, _candidate, _inspection, _records, _store
+from pubanon._snapshots import _audit, _candidate, _inspection, _records, _store, _withdrawal
 from pubanon._snapshots._records import (
     CandidateRecord,
     load_candidate,
@@ -72,6 +73,8 @@ def _correction_parents(store: Path, record: CandidateRecord) -> tuple[str, ...]
     """Return the exact correction parents implied by its frozen scope."""
     if record.replaces is None:
         return () if record.prestate_main is None else (record.prestate_main,)
+    if record.replace_scope == 'withdraw':
+        return (record.replaces,)
     if record.replace_scope == 'all':
         if record.replaces != record.prestate_main:
             raise PubanonError('replacement all must select the published tip')
@@ -85,13 +88,11 @@ def _verify_commit_metadata(
     record: CandidateRecord,
     raw: bytes,
     recovery: str,
-    parents: tuple[str, ...] | None = None,
+    parents: tuple[str, ...],
 ) -> bytes:
     """Require exact retained commit headers and return their shared identity."""
     headers, separator, message = raw.partition(b'\n\n')
     expected_headers = [f'tree {record.tree}'.encode()]
-    if parents is None:
-        parents = () if record.prestate_main is None else (record.prestate_main,)
     expected_headers.extend(f'parent {parent}'.encode() for parent in parents)
     lines = headers.split(b'\n')
     if (
@@ -142,7 +143,7 @@ def _verify_replacement_content(  # noqa: PLR0913
     # Historical content findings belong to the existing exposure acknowledgment
     # flow. Only complete changed entries are new publication content here.
     store = _store.candidate_store_path(paths, project.name)
-    last_new: Snapshot | None = None
+    last_new = None
     for entry in record.replayed:
         old = read_snapshot(store, entry.old, git_dir=store)
         new = read_snapshot(store, entry.new, git_dir=store)
@@ -205,7 +206,7 @@ def _verify_replacement_objects(
         return
     tip, tags = _records.candidate_poststate(record)
     store = _store.candidate_store_path(paths, project)
-    descendants = _candidate.replacement_descendants(store, record.replaces, record.prestate_main)
+    descendants = _store.replacement_descendants(store, record.replaces, record.prestate_main)
     expected = descendants if record.replace_scope == 'one' else ()
     if tuple(entry.old for entry in record.replayed) != expected:
         raise PubanonError('replacement replay does not contain the complete descendant chain')
@@ -216,16 +217,34 @@ def _verify_replacement_objects(
         and record.tag_intent in record.prestate_tags
     ):
         raise PubanonError('intended tag is already published')
-    expected_tags = _records.replacement_poststate_tags(record, record.replayed)
-    if tags != expected_tags or tip != previous:
+    if record.replace_scope == 'withdraw':
+        if record.commit in descendants:
+            raise PubanonError('the new snapshot is one of the withdrawn publications')
+        withdrawal = _withdrawal.derive_withdrawal(
+            store, record.replaces, descendants, record.prestate_tags
+        )
+        if (
+            tags != _withdrawal.withdrawal_poststate(withdrawal, record.commit, record.tag_intent)
+            or tip != previous
+        ):
+            raise PubanonError('withdrawal poststate does not match the published history')
+    elif tags != _records.replacement_poststate_tags(record, record.replayed) or tip != previous:
         raise PubanonError('replacement poststate does not match the complete replay')
+    try:
+        expected_identity = identity.decode('utf-8')
+    except UnicodeDecodeError as exc:
+        raise PubanonError(
+            'retained replacement commit identity is not valid UTF-8',
+            fact=record.commit,
+            recovery='pubanon discard, then pubanon prepare',
+        ) from exc
     audit = _audit.audit_history(
         paths,
         project,
         _audit.published_commits(paths, project, new=tip),
         tags,
         {},
-        identity.decode('utf-8'),
+        expected_identity,
         tip=tip,
     )
     if audit.identity_problems:
@@ -240,7 +259,7 @@ def prove_objects(
     project: str,
     record: CandidateRecord,
     *,
-    recovery: str = 'pubanon discard, then pubanon prepare',
+    recovery: str | None = None,
     anchor: str | None = None,
 ) -> ObjectProof:
     """Prove one stable retained record against its immutable Git objects.
@@ -264,6 +283,13 @@ def prove_objects(
     Raises:
         PubanonError: The record changed or retained objects fail verification.
     """
+    if recovery is None:
+        if record.state == _records.STATE_UNKNOWN_OUTCOME:
+            recovery = 'pubanon publish --resolve'
+        elif record.replace_scope == 'withdraw':
+            recovery = reprepare_advice(record, project=project)
+        else:
+            recovery = 'pubanon discard, then pubanon prepare'
     if load_candidate(paths, project) != record:
         raise PubanonError('snapshot record changed before verification', recovery=recovery)
     store = _store.candidate_store_path(paths, project)
@@ -340,14 +366,33 @@ def materialize_inspect(
     return _inspection.materialize_snapshot(paths, project, commit, snapshot, refresh=refresh)
 
 
-def reprepare_advice(record: CandidateRecord, *, project: str | None = None) -> str:
-    """Describe how to rebuild the selected source revision and release tag."""
+def reprepare_advice(
+    record: CandidateRecord, *, project: str | None = None, source_available: bool = True
+) -> str:
+    """Describe how to rebuild the selected release using the pinned source when available.
+
+    Args:
+        record: Retained snapshot supplying the release selection and optional
+            version.
+        project: Project to select explicitly in both commands.
+        source_available: Whether the pinned commit is available in the
+            configured source.
+            When absent, prepare uses its default source revision.
+    """
     selection = [f'--project={project}'] if project is not None else []
     prepare = ['pubanon', 'prepare', *selection]
-    if record.replaces is not None:
+    if record.replaces is not None and record.replace_scope == 'withdraw':
+        versions = _withdrawal.tag_order(
+            tag
+            for tag, oid in record.prestate_tags.items()
+            if oid == record.replaces and version_from_tag(tag) is not None
+        )
+        prepare.extend(('--withdraw-after', versions[-1] if versions else record.replaces))
+    elif record.replaces is not None:
         selector = 'all' if record.replace_scope == 'all' else record.replaces
         prepare.extend(('--replace', selector))
-    prepare.extend(('--source', record.pinned.commit))
+    if source_available:
+        prepare.extend(('--source', record.pinned.commit))
     if record.tag_intent is not None:
         prepare.extend(('--version', record.tag_intent[1:]))
     discard_command = shell_command('pubanon', 'discard', *selection)
@@ -419,14 +464,7 @@ def inspect_rewritten(
     """
     record = proof.record
     snapshot = proof.snapshot
-    try:
-        _verify_replacement_objects(paths, project, record, proof.identity)
-    except UnicodeDecodeError as exc:
-        raise PubanonError(
-            'retained replacement commit identity is not valid UTF-8',
-            fact=record.commit,
-            recovery='pubanon discard, then pubanon prepare',
-        ) from exc
+    _verify_replacement_objects(paths, project, record, proof.identity)
     selected = select_rewritten_commit(record, selector)
     if selected != record.commit:
         store = _store.candidate_store_path(paths, project)
@@ -473,11 +511,15 @@ def verify_publication_objects(paths: Paths, project: str, record: CandidateReco
 
 
 def confirmed_publication(paths: Paths, project: str, record: CandidateRecord) -> bool:
-    """Validate durable proof that a candidate was previously confirmed.
+    """Validate local proof of publication for the resulting snapshot tip.
 
-    A strict matching publication record or an owned direct archive ref is
-    sufficient. Conflicting provenance or refs raise `PubanonError`; absent
-    evidence returns false. This does not observe the host's current state.
+    The tip needs a matching publication record or an owned direct archive ref.
+    For a replay, evidence for the correction alone is insufficient.
+    Verify retained objects and consistency of the available records and refs
+    without querying the host.
+
+    Returns:
+        `True` for verified tip evidence, `False` when that evidence is absent.
 
     Raises:
         PubanonError: Saved records, owned archive references, or retained
@@ -507,31 +549,27 @@ def confirmed_publication(paths: Paths, project: str, record: CandidateRecord) -
     return True
 
 
-def verify_retained_candidate(  # noqa: PLR0913
+def verify_retained_candidate(
     paths: Paths,
     global_config: GlobalConfig,
     project: ProjectConfig,
     record: CandidateRecord,
     *,
     env: Mapping[str, str],
-    recovery: str | None = None,
 ) -> Snapshot:
     """Re-prove one retained candidate against current content gates.
 
-    Replacement verification proves all required history identity metadata
-    while applying content gates to changed replay content. Unchanged
-    historical disclosure is allowed.
+    Hold the project lock throughout verification. Check the entire correction
+    snapshot, including unchanged entries. For each replayed commit, verify
+    identity and check new or changed entries against content rules. Unchanged
+    replay content may retain historical matches.
 
     Args:
         paths: Derived pubanon paths.
         global_config: Active global configuration.
         project: Active project configuration.
         record: Candidate record loaded by the current command.
-
         env: Current command environment for dynamic private-path terms.
-        recovery: Advice for invalid retained objects or failed current gates.
-            By default, discard and prepare again, keeping a replacement's
-            `--replace`, `--source`, and `--version` choices.
 
     Returns:
         The verified resulting tip snapshot. The record's tree, digest, and
@@ -540,12 +578,11 @@ def verify_retained_candidate(  # noqa: PLR0913
     Raises:
         PubanonError: The record, candidate objects, or current gates fail.
     """
-    if recovery is None:
-        recovery = (
-            'pubanon discard, then pubanon prepare'
-            if record.replaces is None
-            else reprepare_advice(record, project=project.name)
-        )
+    recovery = (
+        'pubanon discard, then pubanon prepare'
+        if record.replaces is None
+        else reprepare_advice(record, project=project.name)
+    )
     proof = prove_objects(paths, project.name, record, recovery=recovery)
     snapshot, identity = proof.snapshot, proof.identity
     _verify_replacement_objects(paths, project.name, record, identity)
@@ -605,7 +642,7 @@ def verify_rewrite_progress(
     ):
         raise PubanonError('rewrite record conflicts with retained snapshot')
     store = _store.candidate_store_path(paths, project)
-    expected = _candidate.replacement_descendants(store, progress.replaces, progress.prestate_main)
+    expected = _store.replacement_descendants(store, progress.replaces, progress.prestate_main)
     if (
         progress.descendants != expected
         or tuple(entry.old for entry in progress.replayed) != expected[: len(progress.replayed)]

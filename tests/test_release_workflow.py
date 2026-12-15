@@ -3,14 +3,17 @@ import os
 import subprocess
 import sys
 from collections.abc import Callable, Mapping
+from dataclasses import replace
 from pathlib import Path
 from typing import cast
 
 import pytest
 
+from pubanon import _config, _gate
 from pubanon._remote import _workflow_checks
 from tests._cli import gh_calls
-from tests._git import git_env
+from tests._git import git_bytes, git_env, git_text
+from tests._setup import make_global_config, make_project_config
 
 _LISTING_ARGS = ['api', '--paginate', '--slurp', 'repos/owner/repo/releases?per_page=100']
 _OWN = Path(__file__).parents[1] / '.github/workflows'
@@ -140,9 +143,7 @@ def _publish_page(
     releases: list[dict[str, object]],
     patch: list[str] | None = None,
 ) -> str:
-    responses: list[dict[str, object]] = [
-        {'args': _LISTING_ARGS, 'stdout': json.dumps([releases])}
-    ]
+    responses = [{'args': _LISTING_ARGS, 'stdout': json.dumps([releases])}]
     if patch is not None:
         responses.append({'args': patch, 'stdout': json.dumps({'html_url': _PUBLISHED_URL})})
     fake_gh.write_text(json.dumps(responses), encoding='utf-8')
@@ -223,6 +224,80 @@ def test_page_step_publishes_the_draft_by_the_latest_rule(
 
     assert gh_calls(tmp_path) == [_LISTING_ARGS, _patch_args(1, latest)]
     assert summary == f'Published the release page for v0.6.0: {_PUBLISHED_URL}\n'
+
+
+@_POSIX_ONLY
+@pytest.mark.parametrize('annotated', [False, True])
+def test_live_release_tag_must_still_select_verified_commit(
+    make_repo: Callable[..., Path], *, annotated: bool
+) -> None:
+    step = _step(_STARTER / 'release.yml', 'publish', 'check-tag')
+    repo = make_repo('example.git', files={'README.md': 'example'})
+    tag = 'v0.6.0'
+    commit = git_text(repo, 'rev-parse', 'HEAD')
+    options = ['-a', '-m', 'release'] if annotated else []
+    git_bytes(repo, 'tag', *options, tag)
+    env = git_env(
+        {
+            'GIT_ALLOW_PROTOCOL': 'file',
+            'GITHUB_SERVER_URL': repo.parent.as_uri(),
+            'GITHUB_REPOSITORY': 'example',
+            'GITHUB_SHA': commit,
+            'TAG': tag,
+        }
+    )
+
+    def _check() -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            ['bash', '-eo', 'pipefail', '-c', str(step['run'])],
+            cwd=repo.parent,
+            env=env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    result = _check()
+    assert result.returncode == 0, result.stderr
+    git_bytes(repo, 'commit', '--allow-empty', '-qm', 'next')
+    git_bytes(repo, 'tag', '-f', *options, tag)
+    moved = _check()
+    assert moved.returncode != 0
+    assert tag in moved.stderr
+    assert commit in moved.stderr
+    git_bytes(repo, 'tag', '-d', tag)
+    git_bytes(repo, 'tag', f'refs/tags/{tag}', commit)
+    assert _check().returncode != 0
+
+
+def test_release_rechecks_the_same_tag_before_upload_and_page_publication() -> None:
+    check = _step(_STARTER / 'release.yml', 'publish', 'check-tag')
+    for directory in (_OWN, _STARTER):
+        jobs = _jobs(directory / 'release.yml')
+        needs = jobs['page']['needs']
+        assert needs == 'publish' or (isinstance(needs, list) and 'publish' in needs)
+        assert jobs['page'].get('if', 'success()') in ('success()', '${{ success() }}')
+        environment = jobs['publish']['environment']
+        assert environment == 'pypi' or (
+            isinstance(environment, dict) and environment['name'] == 'pypi'
+        )
+        assert not jobs['publish'].get('continue-on-error', False)
+        for job in ('publish', 'page'):
+            steps = cast('list[Mapping[str, object]]', jobs[job]['steps'])
+            publication = steps[steps.index(check) + 1]
+            if job == 'page':
+                assert publication.get('id') == 'page'
+            else:
+                assert 'pypi-publish' in str(publication['uses'])
+                assert publication.get('if', 'success()') in ('success()', '${{ success() }}')
+                assert not publication.get('continue-on-error', False)
+
+
+@pytest.mark.parametrize('workflow', ['ci.yml', 'release-start.yml', 'release.yml'])
+def test_starter_workflow_passes_builtin_content_check(workflow: str) -> None:
+    project = replace(make_project_config(_STARTER), self_publication=False)
+    rules = _config.assemble_rules(make_global_config(), project, ())
+    assert not _gate.gate_unit(workflow, (_STARTER / workflow).read_bytes(), rules)
 
 
 @pytest.mark.parametrize('directory', [_STARTER, _OWN])

@@ -15,12 +15,14 @@ from pubanon._config import (
     Paths,
     ProjectConfig,
     create_data_dirs,
+    current_rules,
     gate_host_coordinates,
     require_project_name,
     stage_repository,
     validate_host_segment,
 )
 from pubanon._errors import ObservationTimeoutError, OperationCanceled, PubanonError
+from pubanon._gate import gate_unit
 from pubanon._remote import _host
 from pubanon._remote._ci import (
     RUN_ON_PUSH_VARIABLE,
@@ -47,8 +49,9 @@ from pubanon._snapshots._records import (
     candidate_tip,
     load_candidate,
     load_publication,
+    rewrite_incomplete,
 )
-from pubanon._snapshots._reports import inspect_next_action
+from pubanon._snapshots._reports import inspect_next_action, snapshot_tags
 from pubanon._snapshots._source import Snapshot
 from pubanon._snapshots._store import candidate_store_path, store_path
 from pubanon._snapshots._verification import verify_retained_candidate
@@ -116,8 +119,8 @@ class _InvalidStageRecordError(PubanonError):
 
 def _backup_stage(path: Path, content: bytes) -> None:
     """Keep exact malformed bytes in a unique private sibling before replacement."""
-    descriptor: int | None = None
-    backup: Path | None = None
+    descriptor = None
+    backup = None
     complete = False
     try:
         descriptor, name = tempfile.mkstemp(prefix=f'{path.name}.backup-', dir=path.parent)
@@ -141,15 +144,42 @@ def _backup_stage(path: Path, content: bytes) -> None:
                 backup.unlink(missing_ok=True)
 
 
-def _create_staging_repository(dest: Destination, p: ProjectConfig, tip: str) -> None:
+def _create_staging_repository(
+    paths: Paths, g: GlobalConfig, p: ProjectConfig, dest: Destination, tip: str
+) -> None:
     """Confirm first use and create the private staging repository."""
+    rows = [
+        ('Staging repository', f'{escape(dest.owner)}/{escape(dest.repo)} (private)'),
+        ('Prepared snapshot', tip[:12]),
+    ]
+    if (settings := p.settings) is not None:
+        rules = current_rules(paths, g, p)
+        for name, value in (
+            ('description', settings.description),
+            ('default branch', settings.default_branch),
+        ):
+            unit = f'repository {name}'
+            if gate_unit(unit, value.encode(), rules):
+                raise PubanonError(
+                    f'{unit} did not pass content checks',
+                    fact=f'{name}: {escape(value)}',
+                    recovery=(
+                        'edit the description with pubanon init --edit, then retry'
+                        if name == 'description'
+                        else 'review the rules matching main, then rerun pubanon stage push'
+                    ),
+                )
+            rows.append((name.capitalize(), escape(value or '(empty)')))
+        for label, enabled in (
+            ('Issues', settings.issues),
+            ('Pull requests', settings.pull_requests),
+            ('Discussions', settings.discussions),
+            ('Projects', settings.projects),
+            ('Wiki', settings.wiki),
+        ):
+            rows.append((label, 'on' if enabled else 'off'))
     heading('Staging repository creation')
-    fields(
-        [
-            ('Staging repository', f'{escape(dest.owner)}/{escape(dest.repo)} (private)'),
-            ('Prepared snapshot', tip[:12]),
-        ]
-    )
+    fields(rows)
     if not confirm(
         f'Create the private staging repository {escape(dest.owner)}/{escape(dest.repo)}?'
     ):
@@ -198,7 +228,10 @@ def _preview_stage_push(
             ('Staging repository', f'{escape(dest.owner)}/{escape(dest.repo)} (private)'),
             ('Branch', 'main'),
             ('Current snapshot', expected_old[:12] if expected_old else 'none'),
-            ('Prepared snapshot', f'{escape(record.tag_intent or "untagged")} ({tip[:12]})'),
+            (
+                'Prepared snapshot',
+                f'{snapshot_tags(record, final=True) or "untagged"} ({tip[:12]})',
+            ),
         ],
         indent=2,
     )
@@ -304,7 +337,8 @@ def _refuse_unrequested_checks(dest: Destination, p: ProjectConfig, snapshot: Sn
         return
     connectable = detect(snapshot).connectable
     recovery = (
-        f'connect {escape(connectable[0])} with pubanon init --edit, then prepare a new snapshot'
+        f'connect {escape(connectable[0])} with pubanon init --edit, then run '
+        'pubanon discard and pubanon prepare'
         if len(connectable) == 1
         else 'connect a workflow that declares the hosted and full_tests inputs and runs on '
         'every branch push, or delete CI_RUN_ON_PUSH from the staging repository on GitHub'
@@ -373,7 +407,8 @@ def _require_workflow_jobs(p: ProjectConfig, snapshot: Snapshot) -> None:
             f'required checks are not jobs in {escape(path)}',
             fact=', '.join(escape(name) for name in unknown),
             recovery=(
-                'correct the required checks with pubanon init --edit, then prepare a new snapshot'
+                'correct the required checks with pubanon init --edit, then run '
+                'pubanon discard and pubanon prepare'
             ),
         )
 
@@ -491,13 +526,16 @@ def _status_commit(commit: str | None, label: str, shown_commits: dict[str, str]
 
 def _status_candidate(
     paths: Paths, p: ProjectConfig, commit: str | None, shown_commits: dict[str, str]
-) -> None:
+) -> CandidateRecord | None:
     """Report how the prepared candidate relates to this exact staged snapshot."""
     candidate = load_candidate(paths, p.name)
     if candidate is None:
         output(field('Prepared', 'none'))
-        return
+        return None
     tip = candidate_tip(candidate)
+    if rewrite_incomplete(paths, p.name, candidate):
+        output('Replacement verification pending.', kind='warning')
+        return candidate
     rendered = (
         'matches staged commit'
         if commit is not None and tip == commit
@@ -506,12 +544,13 @@ def _status_candidate(
     detail(field('Prepared candidate', rendered))
     if commit is None:
         detail('Staged commit unknown; cannot compare it with the prepared candidate.')
-        return
+        return candidate
     matches = tip == commit
     if not matches:
         output(field('Prepared', escape(tip[:12])))
         output('Staged check results do not cover the prepared candidate.', kind='warning')
         output('Run pubanon stage push to check the prepared candidate in staging.')
+    return candidate
 
 
 def _unrecognized_stage_tip(dest: Destination, tip: str | None) -> PubanonError:
@@ -547,7 +586,7 @@ def _parse_stage(content: bytes) -> _StageRecord:
     """Decode and validate exact persisted staging bytes."""
     try:
         data = tomllib.loads(content.decode('utf-8'))
-    except (UnicodeError, ValueError) as exc:
+    except (UnicodeError, ValueError, RecursionError) as exc:
         raise _InvalidStageRecordError from exc
     if data.keys() != _STAGE_RECORD_KEYS:
         raise _InvalidStageRecordError
@@ -945,14 +984,16 @@ def candidate_next_action(
         The next command based on the saved route and local staging evidence.
 
     Raises:
-        PubanonError: Staging tracking cannot be read. Malformed tracking
-            instead selects staging repair.
+        PubanonError: Rewrite progress or staging tracking cannot be read.
+            Malformed tracking instead selects staging repair.
     """
     if record is None:
         return 'pubanon prepare'
     recovery = inspect_next_action(record, g, p)
     if recovery != 'pubanon publish':
         return recovery
+    if rewrite_incomplete(paths, p.name, record):
+        return 'pubanon prepare --continue'
     if p.publication_route == 'direct':
         return 'pubanon publish'
     try:
@@ -972,6 +1013,26 @@ def candidate_next_action(
     return action
 
 
+def snapshot_staged(paths: Paths, p: ProjectConfig, record: CandidateRecord) -> bool:
+    """Report whether tracking records this snapshot in the configured staging repository.
+
+    Direct routes and incomplete replacements return false regardless of
+    tracking. Malformed tracking also counts as not staged.
+
+    Raises:
+        PubanonError: Rewrite progress or staging tracking cannot be read.
+    """
+    if p.publication_route == 'direct' or rewrite_incomplete(paths, p.name, record):
+        return False
+    try:
+        stage = load_stage(paths, p.name)
+    except _InvalidStageRecordError:
+        return False
+    return stage is not None and stage == _StageRecord(
+        candidate_tip(record), p.owner, stage_repository(p)
+    )
+
+
 def stage_delete(
     paths: Paths,
     g: GlobalConfig,
@@ -979,24 +1040,23 @@ def stage_delete(
     *,
     yes: bool,
 ) -> None:
-    """Delete the exact configured private staging repository after verification.
+    """Delete the configured private staging repository after verification.
 
-    A malformed record does not supply coordinates. A readable mismatch refuses
-    deletion. Only a successful DELETE followed by classified absence clears
-    local tracking.
-
-    The caller must hold the project lock for the complete operation.
+    Hold the project lock throughout. Only the owner and repository name are
+    compared with readable tracking. A mismatch blocks deletion. A malformed
+    record supplies no coordinates. Clear local tracking only after successful
+    deletion and verified absence.
 
     Args:
         paths: Derived pubanon configuration and data paths.
         g: Global publication identity configuration.
         p: Project publication configuration.
-
         yes: Whether to skip the deletion confirmation.
 
     Raises:
-        PubanonError: Local guards, host facts, deletion, or read-back are
-            unsafe.
+        PubanonError: Local checks, host verification, deletion, or tracking
+            cleanup fails. The repository may already be gone.
+        OperationCanceled: Deletion is declined or interrupted.
     """
     dest = _stage_destination(paths, g, p)
     try:
@@ -1048,7 +1108,14 @@ def stage_delete(
             'staging deletion did not complete',
             recovery='inspect the host, then retry pubanon stage delete',
         )
-    _clear_stage(paths, p.name)
+    try:
+        _clear_stage(paths, p.name)
+    except PubanonError as exc:
+        raise PubanonError(
+            'cannot remove local staging tracking',
+            fact=f'deleted staging repository {escape(dest.owner)}/{escape(dest.repo)}',
+            recovery='fix local file access, then run pubanon stage forget',
+        ) from exc
     output(
         f'Deleted staging repository {escape(dest.owner)}/{escape(dest.repo)} '
         'and its local tracking.',
@@ -1061,6 +1128,11 @@ def stage_forget(paths: Paths, p: ProjectConfig, *, yes: bool) -> None:
     """Forget local staged-candidate comparison without contacting the host.
 
     The caller must hold the project lock for the complete operation.
+
+    Args:
+        paths: Local configuration and data locations.
+        p: Project selected for local tracking removal.
+        yes: Skip confirmation before removing local tracking.
 
     Raises:
         PubanonError: Local staging tracking cannot be removed, or confirmation
@@ -1091,22 +1163,22 @@ def stage_push(
 ) -> None:
     """Push one retained candidate to the private staging branch.
 
-    Create a missing private staging repository after first-use confirmation.
-    Replace only the staging branch and record local staging evidence after
-    verifying the pushed commit. Integrated projects then request CI exactly
-    once;
-    a CI-start failure leaves the verified staging record intact.
+    Hold the project lock throughout. First use requires confirmation to create
+    the private repository. A connected workflow may require creating
+    `CI_RUN_ON_PUSH=false` before pushing. The first push can set `main` as the
+    default branch. These changes can persist after a later failure.
 
-    The caller must hold the project lock for the complete operation.
+    Record the verified push before requesting CI. If the request fails, the
+    staging record remains available.
 
     Args:
         paths: Derived pubanon configuration and data paths.
         g: Global publication identity configuration.
         p: Project publication configuration.
-
-        yes: Whether to skip the replacement-push confirmation. This does not
-            confirm first-use repository creation.
-        ci: Workflow input selection; `None` selects quick local CI.
+        yes: Skip the push preview and confirmation. First-use repository
+            creation still requires confirmation.
+        ci: Workflow input selection; `None` selects quick local CI for a
+            connected workflow.
             Non-default options require `ci_workflow`.
 
     Raises:
@@ -1114,6 +1186,12 @@ def stage_push(
             refs, push, read-back, evidence persistence, or the CI request
             fails. The staging repository may have changed before a later
             failure.
+        OperationCanceled: The operator declines or interrupts the creation or
+            push prompt. A new repository can remain.
+        KeyboardInterrupt: Saving local tracking was interrupted before
+            replacement, after push verification and before requesting CI, or
+            another step outside prompt input was interrupted. Earlier changes
+            can persist.
     """
     ci = ci or StageCiOptions()
     record, tip, snapshot = _stage_push_candidate(paths, g, p, ci)
@@ -1126,7 +1204,7 @@ def stage_push(
 
     _host.require_authenticated_account(dest.account, authority='staging configuration')
     if creating_repository := not _host.repository_visible(dest.owner, dest.repo):
-        _create_staging_repository(dest, p, tip)
+        _create_staging_repository(paths, g, p, dest, tip)
     _verify_stage_facts(dest, recovery='pubanon stage repair')
     refs = _host.read_remote_refs(dest)
     _verify_stage_refs(refs)
@@ -1164,7 +1242,7 @@ def stage_push(
 
     _finish_stage_push(dest, tip, refs, settings)
     _record_stage_push(paths, p.name, _StageRecord(tip, dest.owner, dest.repo))
-    label = escape(record.tag_intent) if record.tag_intent else 'snapshot'
+    label = snapshot_tags(record, final=True) or 'snapshot'
     output(
         f'Staged {label} ({escape(tip[:12])}) in private repository '
         f'{escape(dest.owner)}/{escape(dest.repo)}.',
@@ -1186,7 +1264,10 @@ def stage_push(
 
 
 def stage_repair(paths: Paths, g: GlobalConfig, p: ProjectConfig, *, yes: bool) -> None:
-    """Reconnect recognized staging state under the caller's project lock.
+    """Reconnect local tracking to a recognized staging commit.
+
+    The caller holds the project lock. Repair can set the host default branch
+    to `main`. That change can persist if local recording fails.
 
     Args:
         paths: Derived pubanon configuration and data paths.
@@ -1195,8 +1276,13 @@ def stage_repair(paths: Paths, g: GlobalConfig, p: ProjectConfig, *, yes: bool) 
         yes: Whether to approve the previewed repair without confirmation.
 
     Raises:
-        PubanonError: Observation or local evidence cannot establish supported
-            staging state, repair is declined, or local persistence fails.
+        PubanonError: The staging state cannot be verified or repaired, or
+            local recording fails.
+        OperationCanceled: The operator declines or interrupts the repair
+            prompt.
+        KeyboardInterrupt: A step outside prompt input was interrupted, such as
+            a Git or GitHub call or saving tracking before replacement.
+            A default-branch change can persist.
     """
     try:
         _repair_stage(paths, g, p, yes=yes)
@@ -1234,22 +1320,18 @@ def stage_status(paths: Paths, g: GlobalConfig, p: ProjectConfig) -> None:
             exc.recovery = (
                 'inspect staging access and local evidence, then rerun pubanon stage status'
             )
-        _status_candidate(paths, p, None, shown_commits)
+        try:
+            _status_candidate(paths, p, None, shown_commits)
+        except OperationCanceled:
+            raise
+        except PubanonError as error:
+            output(f'Prepared snapshot details unavailable: {error}', kind='warning')
         raise
-    _status_candidate(paths, p, stage.commit, shown_commits)
-    candidate = load_candidate(paths, p.name)
-    label = (
-        escape(candidate.tag_intent)
-        if candidate is not None
-        and candidate_tip(candidate) == stage.commit
-        and candidate.tag_intent
-        else 'snapshot'
-    )
-    match = (
-        ', same as the prepared snapshot'
-        if candidate is not None and candidate_tip(candidate) == stage.commit
-        else ''
-    )
+    candidate = _status_candidate(paths, p, stage.commit, shown_commits)
+    label, match = 'snapshot', ''
+    if candidate is not None and candidate_tip(candidate) == stage.commit:
+        label = snapshot_tags(candidate, final=True) or 'snapshot'
+        match = ', same as the prepared snapshot'
     output(field('Staged', f'{label} ({escape(stage.commit[:12])}){match}'))
     if tracking_error is not None:
         output(field('Tracking recovery', tracking_error.recovery or 'pubanon stage repair'))
@@ -1261,7 +1343,7 @@ def stage_status(paths: Paths, g: GlobalConfig, p: ProjectConfig) -> None:
             paths,
             g,
             p,
-            load_candidate(paths, p.name),
+            candidate,
             checked_commit=stage.commit if (p.required_checks or p.ci_workflow) else None,
         )
     )

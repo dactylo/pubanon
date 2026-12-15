@@ -91,6 +91,7 @@ _REWRITE_KEYS = frozenset(
     {'correction', 'replaces', 'prestate_main', 'descendants', 'phase', 'replayed', 'pause'}
 )
 _VALID_STATES = frozenset({STATE_RETAINED, STATE_UNKNOWN_OUTCOME})
+type ReplaceScope = Literal['one', 'all', 'withdraw']
 type _TOML_VALUE = (
     str | int | datetime | tuple[str, ...] | dict[str, _TOML_VALUE] | list[dict[str, _TOML_VALUE]]
 )
@@ -189,7 +190,7 @@ class PublicationRecord:
             publications; optional for derived publications.
         replaces: Optional old publication selected for replacement.
         replace_scope: Replace one publication or all old history.
-        derivation: Replay provenance, present exactly when pinned is absent.
+        derivation: Replay provenance, present exactly when `pinned` is absent.
     """
 
     commit: str
@@ -203,7 +204,7 @@ class PublicationRecord:
     confirmed_at: datetime
     source_bookmark: SourceBookmark | None
     replaces: str | None = None
-    replace_scope: Literal['one', 'all'] | None = None
+    replace_scope: ReplaceScope | None = None
     derivation: Derivation | None = None
 
 
@@ -241,8 +242,10 @@ class CandidateRecord:
         state: Retained publication outcome state.
         message: Controlled commit message.
         source_bookmark: Optional source preservation locator.
-        replaces: Optional old publication selected for replacement.
-        replace_scope: Replace one publication or all old history.
+        replaces: Published commit to replace or, for a withdrawal, the commit
+            to keep. Omit for an ordinary publication.
+        replace_scope: Correct one publication, replace all history, or
+            withdraw publications after the selected commit.
         tip: Complete replacement main tip; absent while replay is incomplete.
         poststate_tags: Complete replacement tags, including an explicit empty
             map.
@@ -262,7 +265,7 @@ class CandidateRecord:
     message: str
     source_bookmark: SourceBookmark | None = None
     replaces: str | None = None
-    replace_scope: Literal['one', 'all'] | None = None
+    replace_scope: ReplaceScope | None = None
     tip: str | None = None
     poststate_tags: dict[str, str] | None = None
     replayed: tuple[ReplayEntry, ...] = ()
@@ -286,8 +289,8 @@ class RewriteRecord:
     in oldest-first order through `prestate_main`. It is empty when `replaces`
     is already the old tip.
 
-    `replayed` is a completed prefix of `descendants`. Only the exporting and
-    awaiting phases carry a pause, for the next unprocessed descendant.
+    `replayed` is a completed prefix of `descendants`. Only the `exporting` and
+    `awaiting` phases carry a pause, for the next unprocessed descendant.
     """
 
     correction: str
@@ -387,10 +390,17 @@ def _publication_inventory(directory: Path, suffix: str, error: str) -> tuple[Pa
         raise PubanonError(error) from exc
 
 
-def _read(path: Path, error: str, *, fact: str | None = None) -> dict[str, object] | None:
+def _read(
+    path: Path, error: str, *, fact: str | None = None, retained: bool = False
+) -> dict[str, object] | None:
     """Load a strict UTF-8 TOML document without creating directories."""
     try:
-        if not path.exists():
+        if retained:
+            try:
+                path.lstat()
+            except FileNotFoundError:
+                return None
+        elif not path.exists():
             return None
         return tomllib.loads(path.read_text(encoding='utf-8'))
     # tomllib.loads raises RecursionError for deeply nested records.
@@ -419,12 +429,12 @@ def _replay_data(entry: ReplayEntry) -> dict[str, _TOML_VALUE]:
     return data
 
 
-def _scope(data: Mapping[str, object], error: str) -> Literal['one', 'all'] | None:
+def _scope(data: Mapping[str, object], error: str) -> ReplaceScope | None:
     """Read an optional supported replacement scope."""
     scope = _optional_string(data, 'replace_scope', error)
-    if scope not in {None, 'one', 'all'}:
+    if scope not in {None, 'one', 'all', 'withdraw'}:
         raise PubanonError(error)
-    return cast("Literal['one', 'all'] | None", scope)
+    return cast('ReplaceScope | None', scope)
 
 
 def _shared_data(record: CandidateRecord | PublicationRecord) -> dict[str, _TOML_VALUE]:
@@ -458,14 +468,6 @@ def _string(data: Mapping[str, object], key: str, error: str) -> str:
     if not isinstance(value, str):
         raise PubanonError(error)
     return value
-
-
-def _strings(data: Mapping[str, object], key: str, error: str) -> tuple[str, ...]:
-    """Read a strict array of TOML strings."""
-    values = _array(data, key, error)
-    if any(not isinstance(value, str) for value in values):
-        raise PubanonError(error)
-    return cast('tuple[str, ...]', tuple(values))
 
 
 def _table(data: Mapping[str, object], key: str, error: str) -> dict[str, object]:
@@ -505,78 +507,6 @@ def _pinned(data: Mapping[str, object], error: str) -> PinnedSource:
         kind,
         _optional_string(table, 'selector_name', error),
         _optional_string(table, 'selector_oid', error),
-    )
-
-
-def _tables(data: Mapping[str, object], key: str, error: str) -> tuple[dict[str, object], ...]:
-    """Read strict table entries from one required TOML array."""
-    result: list[dict[str, object]] = []
-    for item in _array(data, key, error):
-        if not isinstance(item, dict):
-            raise PubanonError(error)
-        result.append(cast('dict[str, object]', item))
-    return tuple(result)
-
-
-def _conflicts(data: Mapping[str, object], error: str) -> tuple[ConflictEntry, ...]:
-    """Read strict conflict groups and stage arrays."""
-    conflicts: list[ConflictEntry] = []
-    for table in _tables(data, 'conflicts', error):
-        _keys(
-            table, {'paths', 'conflict_type', 'message', 'decision_paths', 'stages'}, set(), error
-        )
-        stages: list[ConflictStage] = []
-        for stage in _tables(table, 'stages', error):
-            _keys(stage, {'path', 'mode', 'oid', 'stage'}, set(), error)
-            stages.append(
-                ConflictStage(
-                    _string(stage, 'path', error),
-                    _integer(stage, 'mode', error),
-                    _string(stage, 'oid', error),
-                    cast('Literal[1, 2, 3]', _integer(stage, 'stage', error)),
-                )
-            )
-        conflicts.append(
-            ConflictEntry(
-                _strings(table, 'paths', error),
-                _string(table, 'conflict_type', error),
-                _string(table, 'message', error),
-                tuple(stages),
-                _strings(table, 'decision_paths', error),
-            )
-        )
-    return tuple(conflicts)
-
-
-def _resolutions(data: Mapping[str, object], error: str) -> tuple[Resolution, ...]:
-    """Read exact completed resolution tables."""
-    resolutions: list[Resolution] = []
-    for table in _tables(data, 'resolutions', error):
-        _keys(table, {'paths', 'action'}, {'new_path'}, error)
-        action = _string(table, 'action', error)
-        if action not in {'keep', 'delete', 'rename'}:
-            raise PubanonError(error)
-        resolutions.append(
-            Resolution(
-                _strings(table, 'paths', error),
-                cast("Literal['keep', 'delete', 'rename']", action),
-                _optional_string(table, 'new_path', error),
-            )
-        )
-    return tuple(resolutions)
-
-
-def _derivation(data: Mapping[str, object], error: str) -> Derivation | None:
-    """Read optional derivation provenance without manufacturing source facts."""
-    if 'derivation' not in data:
-        return None
-    table = _table(data, 'derivation', error)
-    _keys(table, {'original', 'correction', 'resolutions'}, {'original_source'}, error)
-    return Derivation(
-        _string(table, 'original', error),
-        _optional_string(table, 'original_source', error),
-        _string(table, 'correction', error),
-        _resolutions(table, error),
     )
 
 
@@ -714,30 +644,6 @@ def _bookmark(
     return bookmark
 
 
-def _replayed(data: Mapping[str, object], project: str, error: str) -> tuple[ReplayEntry, ...]:
-    """Read exact replay mappings and their nested source locators."""
-    entries: list[ReplayEntry] = []
-    for table in _tables(data, 'replayed', error):
-        _keys(
-            table,
-            {'old', 'new', 'resolutions'},
-            {'original_source', 'original_bookmark', 'source_bookmark'},
-            error,
-        )
-        old, new = _string(table, 'old', error), _string(table, 'new', error)
-        entries.append(
-            ReplayEntry(
-                old,
-                new,
-                _optional_string(table, 'original_source', error),
-                _bookmark(table, project, old, error, 'original_bookmark'),
-                _bookmark(table, project, new, error),
-                _resolutions(table, error),
-            )
-        )
-    return tuple(entries)
-
-
 def _validate_path(path: str, error: str) -> None:
     """Reject traversal and repository metadata paths in durable file decisions."""
     if (
@@ -807,7 +713,7 @@ def _validate_replacement(
     elif (
         _OID_PATTERN.fullmatch(replaces) is None
         or replaces == commit
-        or scope not in {'one', 'all'}
+        or scope not in {'one', 'all', 'withdraw'}
     ):
         raise PubanonError(error)
 
@@ -865,6 +771,8 @@ def _validate_publication(record: PublicationRecord, project: str) -> None:
     """Validate a confirmed record's provenance form and UTC timestamp."""
     error = 'invalid published snapshot record'
     _validate_common(record, project, error)
+    if record.replace_scope == 'withdraw':
+        raise PubanonError(error)
     if record.confirmed_at.tzinfo is None or record.confirmed_at.utcoffset() != timedelta(0):
         raise PubanonError(error)
     if (record.pinned is None) == (record.derivation is None):
@@ -947,30 +855,27 @@ def _validate_rewrite(record: RewriteRecord, project: str) -> None:
         _validate_conflict(conflict, error)
 
 
-def _validate_tags(tags: dict[str, str], error: str) -> None:
-    """Require supported retained tag names and full object IDs."""
-    if any(
-        not tag
-        or re.search(r'[\x00-\x20\x7f~^:?*\[\\]', tag) is not None
-        or _OID_PATTERN.fullmatch(oid) is None
-        for tag, oid in tags.items()
+def _validate_withdrawal(record: CandidateRecord, error: str) -> None:
+    """Require a complete withdrawal with only unchanged tags and its optional new tag."""
+    tags = record.poststate_tags
+    if (
+        record.replaces == record.prestate_main
+        or record.replayed
+        or record.tip != record.commit
+        or tags is None
+        or (
+            record.tag_intent is not None
+            and (
+                record.tag_intent in record.prestate_tags
+                or tags.get(record.tag_intent) != record.commit
+            )
+        )
+        or any(
+            tag != record.tag_intent and record.prestate_tags.get(tag) != oid
+            for tag, oid in tags.items()
+        )
     ):
         raise PubanonError(error)
-
-
-def _write(
-    path: Path, content: str, error: str, saved_error: str, *, fact: str | None = None
-) -> None:
-    """Durably replace one private record through a same-directory temporary."""
-    try:
-        _filesystem.write_private(path, content.encode('utf-8'))
-    except UnicodeError as exc:
-        raise PubanonError(error, fact=fact) from exc
-    except _filesystem.DurableWriteError as exc:
-        if exc.interrupted_before_replacement:
-            raise KeyboardInterrupt from exc.__cause__
-        message = saved_error if exc.may_have_saved else error
-        raise PubanonError(message, fact=fact) from exc.__cause__
 
 
 def candidate_tip(record: CandidateRecord) -> str:
@@ -1051,6 +956,145 @@ def publication_path(paths: Paths, project: str, commit: str) -> Path:
     return path
 
 
+def publication_ref(commit: str) -> str:
+    """Return the publication-store reference protecting one commit.
+
+    Raises:
+        PubanonError: The commit is not a full supported lowercase object ID.
+    """
+    if _OID_PATTERN.fullmatch(commit) is None:
+        raise PubanonError('invalid published snapshot commit ID')
+    return f'refs/pubanon/published/{commit}'
+
+
+def publication_source(record: PublicationRecord) -> str | None:
+    """Return pinned source provenance or the original input of a derivation.
+
+    Returns:
+        The recorded source commit, or `None` when no source input is known.
+    """
+    if record.pinned is not None:
+        return record.pinned.commit
+    return record.derivation.original_source if record.derivation is not None else None
+
+
+def record_strings(data: Mapping[str, object], key: str, error: str) -> tuple[str, ...]:
+    """Read a strict array of TOML strings.
+
+    Raises:
+        PubanonError: The field is missing or is not an array of strings.
+    """
+    values = _array(data, key, error)
+    if any(not isinstance(value, str) for value in values):
+        raise PubanonError(error)
+    return cast('tuple[str, ...]', tuple(values))
+
+
+def record_tables(
+    data: Mapping[str, object], key: str, error: str
+) -> tuple[dict[str, object], ...]:
+    """Read strict table entries from one required TOML array.
+
+    Raises:
+        PubanonError: The field is missing or is not an array of tables.
+    """
+    result: list[dict[str, object]] = []
+    for item in _array(data, key, error):
+        if not isinstance(item, dict):
+            raise PubanonError(error)
+        result.append(cast('dict[str, object]', item))
+    return tuple(result)
+
+
+def _conflicts(data: Mapping[str, object], error: str) -> tuple[ConflictEntry, ...]:
+    """Read strict conflict groups and stage arrays."""
+    conflicts: list[ConflictEntry] = []
+    for table in record_tables(data, 'conflicts', error):
+        _keys(
+            table, {'paths', 'conflict_type', 'message', 'decision_paths', 'stages'}, set(), error
+        )
+        stages: list[ConflictStage] = []
+        for stage in record_tables(table, 'stages', error):
+            _keys(stage, {'path', 'mode', 'oid', 'stage'}, set(), error)
+            number = _integer(stage, 'stage', error)
+            if number not in (1, 2, 3):
+                raise PubanonError(error)
+            stages.append(
+                ConflictStage(
+                    _string(stage, 'path', error),
+                    _integer(stage, 'mode', error),
+                    _string(stage, 'oid', error),
+                    number,
+                )
+            )
+        conflicts.append(
+            ConflictEntry(
+                record_strings(table, 'paths', error),
+                _string(table, 'conflict_type', error),
+                _string(table, 'message', error),
+                tuple(stages),
+                record_strings(table, 'decision_paths', error),
+            )
+        )
+    return tuple(conflicts)
+
+
+def _resolutions(data: Mapping[str, object], error: str) -> tuple[Resolution, ...]:
+    """Read exact completed resolution tables."""
+    resolutions: list[Resolution] = []
+    for table in record_tables(data, 'resolutions', error):
+        _keys(table, {'paths', 'action'}, {'new_path'}, error)
+        action = _string(table, 'action', error)
+        if action not in {'keep', 'delete', 'rename'}:
+            raise PubanonError(error)
+        resolutions.append(
+            Resolution(
+                record_strings(table, 'paths', error),
+                cast("Literal['keep', 'delete', 'rename']", action),
+                _optional_string(table, 'new_path', error),
+            )
+        )
+    return tuple(resolutions)
+
+
+def _derivation(data: Mapping[str, object], error: str) -> Derivation | None:
+    """Read optional derivation provenance without manufacturing source facts."""
+    if 'derivation' not in data:
+        return None
+    table = _table(data, 'derivation', error)
+    _keys(table, {'original', 'correction', 'resolutions'}, {'original_source'}, error)
+    return Derivation(
+        _string(table, 'original', error),
+        _optional_string(table, 'original_source', error),
+        _string(table, 'correction', error),
+        _resolutions(table, error),
+    )
+
+
+def _replayed(data: Mapping[str, object], project: str, error: str) -> tuple[ReplayEntry, ...]:
+    """Read exact replay mappings and their nested source locators."""
+    entries: list[ReplayEntry] = []
+    for table in record_tables(data, 'replayed', error):
+        _keys(
+            table,
+            {'old', 'new', 'resolutions'},
+            {'original_source', 'original_bookmark', 'source_bookmark'},
+            error,
+        )
+        old, new = _string(table, 'old', error), _string(table, 'new', error)
+        entries.append(
+            ReplayEntry(
+                old,
+                new,
+                _optional_string(table, 'original_source', error),
+                _bookmark(table, project, old, error, 'original_bookmark'),
+                _bookmark(table, project, new, error),
+                _resolutions(table, error),
+            )
+        )
+    return tuple(entries)
+
+
 def load_publication(paths: Paths, project: str, commit: str) -> PublicationRecord | None:
     """Load a confirmed record keyed by its full commit ID.
 
@@ -1119,82 +1163,6 @@ def list_publications(paths: Paths, project: str) -> tuple[PublicationRecord, ..
     return tuple(records)
 
 
-def mark_publication_deleted(paths: Paths, project: str, commit: str) -> None:
-    """Persist a deletion without retaining Git objects or source provenance.
-
-    The caller must hold the project lock for the complete operation.
-
-    Raises:
-        PubanonError: The identifiers are invalid or the local deletion cannot
-            be durably saved.
-    """
-    path = publication_path(paths, project, commit).with_suffix('.deleted')
-    try:
-        create_data_dirs(paths, project)
-        path.parent.mkdir(mode=0o700, exist_ok=True)
-    except OSError as exc:
-        raise PubanonError('cannot save local snapshot deletion', fact=commit) from exc
-    _write(
-        path,
-        '',
-        'cannot save local snapshot deletion',
-        'local snapshot deletion may have been saved',
-        fact=commit,
-    )
-
-
-def publication_ref(commit: str) -> str:
-    """Return the publication-store reference protecting one commit.
-
-    Raises:
-        PubanonError: The commit is not a full supported lowercase object ID.
-    """
-    if _OID_PATTERN.fullmatch(commit) is None:
-        raise PubanonError('invalid published snapshot commit ID')
-    return f'refs/pubanon/published/{commit}'
-
-
-def publication_source(record: PublicationRecord) -> str | None:
-    """Return pinned source provenance or the original input of a derivation.
-
-    Returns:
-        The recorded source commit, or `None` when no source input is known.
-    """
-    if record.pinned is not None:
-        return record.pinned.commit
-    return record.derivation.original_source if record.derivation is not None else None
-
-
-def relocate_publication_source(
-    paths: Paths, project: str, expected: PublicationRecord, bookmark: SourceBookmark
-) -> PublicationRecord:
-    """Durably replace only a verified source locator before local deletion.
-
-    Callers hold the project lock and verify the exact bookmark and source OID
-    at the relocated repository. All provenance and confirmation time remain
-    unchanged; a changed or missing prior record refuses the replacement.
-
-    Raises:
-        PubanonError: The locator conflicts, prior provenance changed, or the
-            replacement cannot be durably saved.
-    """
-    if expected.source_bookmark is None or bookmark.refname != expected.source_bookmark.refname:
-        raise PubanonError('relocated source bookmark conflicts with publication')
-    record = replace(expected, source_bookmark=bookmark)
-    _validate_publication(record, project)
-    if load_publication(paths, project, expected.commit) != expected:
-        raise PubanonError('published snapshot record changed before source relocation')
-    path = publication_path(paths, project, expected.commit)
-    _write(
-        path,
-        _publication_text(record),
-        'cannot save relocated publication source',
-        'relocated publication source may have been saved',
-        fact=escape(path_text(path)),
-    )
-    return record
-
-
 def replacement_poststate_tags(
     record: CandidateRecord, replayed: Sequence[ReplayEntry]
 ) -> dict[str, str]:
@@ -1209,7 +1177,13 @@ def replacement_poststate_tags(
         A new tag mapping that preserves unaffected tags for a single
         replacement, or contains only the intended tag when replacing all
         history.
+
+    Raises:
+        ValueError: Withdrawal tags require a partition of the published
+            history.
     """
+    if record.replace_scope == 'withdraw':
+        raise ValueError('withdrawal tags require the published history')
     if record.replace_scope == 'all':
         return {} if record.tag_intent is None else {record.tag_intent: record.commit}
     mapping = {record.replaces: record.commit}
@@ -1218,6 +1192,88 @@ def replacement_poststate_tags(
     if record.replaces not in record.prestate_tags.values() and record.tag_intent is not None:
         tags[record.tag_intent] = record.commit
     return tags
+
+
+def rewrite_directory(paths: Paths, project: str) -> Path:
+    """Return the private conflict export directory without creating it.
+
+    Raises:
+        PubanonError: The project name is invalid.
+    """
+    return project_dir(paths, project) / 'rewrite'
+
+
+def rewrite_path(paths: Paths, project: str) -> Path:
+    """Return the private durable rewrite record path.
+
+    Raises:
+        PubanonError: The project name is invalid.
+    """
+    return project_dir(paths, project) / 'rewrite.toml'
+
+
+def load_rewrite(paths: Paths, project: str) -> RewriteRecord | None:
+    """Load strict frozen rewrite progress if present.
+
+    Returns:
+        The validated progress, or `None` when it is absent.
+
+    Raises:
+        PubanonError: Progress cannot be read or is invalid, including
+            inconsistent phase and pause relationships.
+    """
+    error = 'invalid rewrite record'
+    data = _read(rewrite_path(paths, project), error, retained=True)
+    if data is None:
+        return None
+    _keys(data, set(_REWRITE_KEYS - {'pause'}), {'pause'}, error)
+    pause = None
+    if 'pause' in data:
+        table = _table(data, 'pause', error)
+        _keys(table, {'old', 'tree', 'conflicts'}, set(), error)
+        pause = RewritePause(
+            _string(table, 'old', error), _string(table, 'tree', error), _conflicts(table, error)
+        )
+    phase = _string(data, 'phase', error)
+    if phase not in {'replaying', 'exporting', 'awaiting'}:
+        raise PubanonError(error)
+    record = RewriteRecord(
+        _string(data, 'correction', error),
+        _string(data, 'replaces', error),
+        _string(data, 'prestate_main', error),
+        record_strings(data, 'descendants', error),
+        cast("Literal['replaying', 'exporting', 'awaiting']", phase),
+        _replayed(data, project, error),
+        pause,
+    )
+    _validate_rewrite(record, project)
+    return record
+
+
+def rewrite_incomplete(paths: Paths, project: str, record: CandidateRecord) -> bool:
+    """Report whether a retained replacement still needs `prepare --continue`.
+
+    Raises:
+        PubanonError: Saved rewrite progress cannot be read or is invalid.
+    """
+    return record.replaces is not None and (
+        record.tip is None or load_rewrite(paths, project) is not None
+    )
+
+
+def validate_record_tags(tags: Mapping[str, str], error: str) -> None:
+    """Require supported retained tag names and full object IDs.
+
+    Raises:
+        PubanonError: A name or object ID is invalid.
+    """
+    if any(
+        not tag
+        or re.search(r'[\x00-\x20\x7f~^:?*\[\\]', tag) is not None
+        or _OID_PATTERN.fullmatch(oid) is None
+        for tag, oid in tags.items()
+    ):
+        raise PubanonError(error)
 
 
 def _validate_candidate(record: CandidateRecord, project: str) -> None:
@@ -1229,21 +1285,30 @@ def _validate_candidate(record: CandidateRecord, project: str) -> None:
         raise PubanonError(error)
     if record.prestate_main is not None and _OID_PATTERN.fullmatch(record.prestate_main) is None:
         raise PubanonError(error)
-    _validate_tags(record.prestate_tags, error)
+    validate_record_tags(record.prestate_tags, error)
     if record.replaces is None:
         if record.tip is not None or record.poststate_tags is not None or record.replayed:
             raise PubanonError(error)
         return
-    if record.prestate_main is None:
+    if (
+        record.prestate_main is None
+        or (record.replace_scope == 'all' and record.replaces != record.prestate_main)
+        or (
+            record.replace_scope == 'one'
+            and record.tag_intent is not None
+            and sum(oid == record.replaces for oid in record.prestate_tags.values()) > 1
+        )
+    ):
         raise PubanonError(error)
-    if record.replace_scope == 'all' and record.replaces != record.prestate_main:
-        raise PubanonError(error)
+    if record.replace_scope == 'withdraw':
+        _validate_withdrawal(record, error)
+        return
     if record.tip is None and record.poststate_tags is None and not record.replayed:
         return
     if record.tip is None or record.poststate_tags is None:
         raise PubanonError(error)
     _validate_replayed(record.replayed, project, error)
-    _validate_tags(record.poststate_tags, error)
+    validate_record_tags(record.poststate_tags, error)
     if (
         record.tip != (record.replayed[-1].new if record.replayed else record.commit)
         or record.poststate_tags != replacement_poststate_tags(record, record.replayed)
@@ -1258,7 +1323,7 @@ def _validate_candidate(record: CandidateRecord, project: str) -> None:
 def _read_candidate(paths: Paths, project: str) -> CandidateRecord | None:
     """Read and validate a retained snapshot record when present."""
     error = 'invalid snapshot record'
-    data = _read(candidate_path(paths, project), error)
+    data = _read(candidate_path(paths, project), error, retained=True)
     if data is None:
         return None
     if data.keys() - _CANDIDATE_KEYS or _CANDIDATE_REQUIRED - data.keys():
@@ -1306,76 +1371,105 @@ def load_candidate(paths: Paths, project: str) -> CandidateRecord | None:
     try:
         return _read_candidate(paths, project)
     except PubanonError as error:
+        if isinstance(error.__cause__, OSError):
+            raise PubanonError(
+                'cannot read snapshot record',
+                fact=escape(path_text(candidate_path(paths, project))),
+                recovery=(
+                    'restore access to the record, then settle any uncertain push outcome '
+                    'with pubanon publish --resolve'
+                ),
+            ) from error
         if error.recovery is None:
-            error.recovery = 'pubanon discard --force, then pubanon prepare'
+            error.recovery = (
+                'check the push outcome on GitHub first. Only run pubanon discard --force '
+                'if you accept losing the evidence needed to resolve an unsettled push. '
+                'After discarding, run pubanon prepare.'
+            )
         raise
 
 
-def rewrite_directory(paths: Paths, project: str) -> Path:
-    """Return the private conflict export directory without creating it.
+def write_record(
+    path: Path, content: str, error: str, saved_error: str, *, fact: str | None = None
+) -> None:
+    """Durably replace one private UTF-8 record.
+
+    Args:
+        path: Destination record.
+        content: Serialized record.
+        error: Failure message when the destination is unchanged.
+        saved_error: Failure message when replacement may have occurred.
+        fact: Optional diagnostic context for either failure.
 
     Raises:
-        PubanonError: The project name is invalid.
+        PubanonError: Encoding or saving the record failed.
+        KeyboardInterrupt: An interrupt preceded the replacement attempt.
     """
-    return project_dir(paths, project) / 'rewrite'
+    try:
+        _filesystem.write_private(path, content.encode('utf-8'))
+    except UnicodeError as exc:
+        raise PubanonError(error, fact=fact) from exc
+    except _filesystem.DurableWriteError as exc:
+        if exc.interrupted_before_replacement:
+            raise KeyboardInterrupt from exc.__cause__
+        message = saved_error if exc.may_have_saved else error
+        raise PubanonError(message, fact=fact) from exc.__cause__
 
 
-def rewrite_path(paths: Paths, project: str) -> Path:
-    """Return the private durable rewrite record path.
+def mark_publication_deleted(paths: Paths, project: str, commit: str) -> None:
+    """Persist a deletion without retaining Git objects or source provenance.
+
+    The caller must hold the project lock for the complete operation.
 
     Raises:
-        PubanonError: The project name is invalid.
+        PubanonError: The identifiers are invalid or the local deletion cannot
+            be durably saved.
+        KeyboardInterrupt: The write was interrupted before replacement began.
     """
-    return project_dir(paths, project) / 'rewrite.toml'
-
-
-def load_rewrite(paths: Paths, project: str) -> RewriteRecord | None:
-    """Load strict frozen rewrite progress if present.
-
-    Returns:
-        The validated progress, or `None` when it is absent.
-
-    Raises:
-        PubanonError: Progress cannot be read or is invalid, including
-            inconsistent phase and pause relationships.
-    """
-    error = 'invalid rewrite record'
-    data = _read(rewrite_path(paths, project), error)
-    if data is None:
-        return None
-    _keys(data, set(_REWRITE_KEYS - {'pause'}), {'pause'}, error)
-    pause = None
-    if 'pause' in data:
-        table = _table(data, 'pause', error)
-        _keys(table, {'old', 'tree', 'conflicts'}, set(), error)
-        pause = RewritePause(
-            _string(table, 'old', error), _string(table, 'tree', error), _conflicts(table, error)
-        )
-    phase = _string(data, 'phase', error)
-    if phase not in {'replaying', 'exporting', 'awaiting'}:
-        raise PubanonError(error)
-    record = RewriteRecord(
-        _string(data, 'correction', error),
-        _string(data, 'replaces', error),
-        _string(data, 'prestate_main', error),
-        _strings(data, 'descendants', error),
-        cast("Literal['replaying', 'exporting', 'awaiting']", phase),
-        _replayed(data, project, error),
-        pause,
+    path = publication_path(paths, project, commit).with_suffix('.deleted')
+    try:
+        create_data_dirs(paths, project)
+        path.parent.mkdir(mode=0o700, exist_ok=True)
+    except OSError as exc:
+        raise PubanonError('cannot save local snapshot deletion', fact=commit) from exc
+    write_record(
+        path,
+        '',
+        'cannot save local snapshot deletion',
+        'local snapshot deletion may have been saved',
+        fact=commit,
     )
-    _validate_rewrite(record, project)
+
+
+def relocate_publication_source(
+    paths: Paths, project: str, expected: PublicationRecord, bookmark: SourceBookmark
+) -> PublicationRecord:
+    """Durably replace only a verified source locator before local deletion.
+
+    Callers hold the project lock and verify the exact bookmark and source OID
+    at the relocated repository. All provenance and confirmation time remain
+    unchanged; a changed or missing prior record refuses the replacement.
+
+    Raises:
+        PubanonError: The locator conflicts, prior provenance changed, or the
+            replacement cannot be durably saved.
+        KeyboardInterrupt: The write was interrupted before replacement began.
+    """
+    if expected.source_bookmark is None or bookmark.refname != expected.source_bookmark.refname:
+        raise PubanonError('relocated source bookmark conflicts with publication')
+    record = replace(expected, source_bookmark=bookmark)
+    _validate_publication(record, project)
+    if load_publication(paths, project, expected.commit) != expected:
+        raise PubanonError('published snapshot record changed before source relocation')
+    path = publication_path(paths, project, expected.commit)
+    write_record(
+        path,
+        _publication_text(record),
+        'cannot save relocated publication source',
+        'relocated publication source may have been saved',
+        fact=escape(path_text(path)),
+    )
     return record
-
-
-def rewrite_incomplete(paths: Paths, project: str, record: CandidateRecord) -> bool:
-    """Report whether a retained replacement still needs `prepare --continue`.
-
-    Raises:
-        PubanonError: Saved rewrite progress cannot be read or is invalid.
-    """
-    return record.replaces is not None and (
-        record.tip is None or load_rewrite(paths, project) is not None
-    )
 
 
 def save_candidate(paths: Paths, project: str, record: CandidateRecord) -> None:
@@ -1385,11 +1479,12 @@ def save_candidate(paths: Paths, project: str, record: CandidateRecord) -> None:
 
     Raises:
         PubanonError: The candidate state is invalid or cannot be persisted.
+        KeyboardInterrupt: The write was interrupted before replacement began.
     """
     _validate_candidate(record, project)
     content = _candidate_text(record)
     create_data_dirs(paths, project)
-    _write(
+    write_record(
         candidate_path(paths, project),
         content,
         'cannot save snapshot record',
@@ -1407,6 +1502,7 @@ def save_publication(paths: Paths, project: str, record: PublicationRecord) -> N
     Raises:
         PubanonError: The record is invalid, conflicts with confirmed
             provenance, or cannot be persisted.
+        KeyboardInterrupt: The write was interrupted before replacement began.
     """
     _validate_publication(record, project)
     path = publication_path(paths, project, record.commit)
@@ -1424,7 +1520,7 @@ def save_publication(paths: Paths, project: str, record: PublicationRecord) -> N
         _filesystem.chmod(path.parent, 0o700)
     except OSError as exc:
         raise PubanonError('cannot create published snapshot record directory') from exc
-    _write(
+    write_record(
         path,
         content,
         'cannot save published snapshot record',
@@ -1440,6 +1536,7 @@ def save_rewrite(paths: Paths, project: str, record: RewriteRecord) -> None:
 
     Raises:
         PubanonError: Progress is invalid or cannot be persisted.
+        KeyboardInterrupt: The write was interrupted before replacement began.
     """
     _validate_rewrite(record, project)
     data: dict[str, _TOML_VALUE] = {
@@ -1458,7 +1555,7 @@ def save_rewrite(paths: Paths, project: str, record: RewriteRecord) -> None:
         }
     content = '\n'.join(_toml_lines(data, 'invalid rewrite record')) + '\n'
     create_data_dirs(paths, project)
-    _write(
+    write_record(
         rewrite_path(paths, project),
         content,
         'cannot save rewrite record',

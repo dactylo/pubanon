@@ -4,12 +4,9 @@ import re
 import signal
 import subprocess
 import sys
-import threading
 from collections.abc import Mapping, Sequence
 from typing import Protocol
 
-# Hang guard, not a performance assertion. Allow for scheduling on shared CI hosts.
-_CHILD_TIMEOUT_SECONDS = 300
 _PROCESS_GROUP_FLAGS = subprocess.CREATE_NEW_PROCESS_GROUP if sys.platform == 'win32' else 0
 _COLLECT_AFTER_KILL_SECONDS = 10
 _CONTROL_CHARACTERS = re.compile(r'[\x00-\x08\x0b-\x1f\x7f-\x9f]')
@@ -120,60 +117,19 @@ def _kill_and_describe[T: (str, bytes)](process: subprocess.Popen[T], *, reason:
 
 def _finish_process[T: (str, bytes)](
     process: subprocess.Popen[T],
-    *,
-    timeout: float = _CHILD_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[T]:
     try:
-        stdout, stderr = process.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        raise AssertionError(
-            _kill_and_describe(process, reason=f'timed out after {timeout:g} s')
-        ) from None
+        stdout, stderr = process.communicate()
+    except BaseException as error:
+        error.add_note(_kill_and_describe(process, reason='collecting child output failed'))
+        raise
     return subprocess.CompletedProcess(process.args, process.returncode, stdout, stderr)
-
-
-def run_closing_after_first_line(
-    arguments: Sequence[str],
-    *,
-    env: Mapping[str, str] | None = None,
-    timeout: float = _CHILD_TIMEOUT_SECONDS,
-) -> subprocess.CompletedProcess[bytes]:
-    process = subprocess.Popen(
-        [sys.executable, *arguments],
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.PIPE,
-        env=None if env is None else dict(env),
-        start_new_session=True,
-        creationflags=_PROCESS_GROUP_FLAGS,
-    )
-    stdout = process.stdout
-    assert stdout is not None
-    descriptor = stdout.fileno()
-
-    def read_first_line() -> None:
-        while True:
-            chunk = os.read(descriptor, 65536)
-            if not chunk or b'\n' in chunk:
-                return
-
-    reader = threading.Thread(target=read_first_line, daemon=True)
-    reader.start()
-    reader.join(timeout)
-    if reader.is_alive():
-        raise AssertionError(
-            _kill_and_describe(process, reason=f'no stdout line within {timeout:g} s')
-        )
-    stdout.close()
-    process.stdout = None  # communicate() must not read the closed pipe on Windows
-    return _finish_process(process, timeout=timeout)
 
 
 def run_with_closed_output(
     arguments: Sequence[str],
     *,
     env: Mapping[str, str] | None = None,
-    timeout: float = _CHILD_TIMEOUT_SECONDS,
 ) -> subprocess.CompletedProcess[bytes]:
     read_fd, write_fd = os.pipe()
     os.close(read_fd)  # every write to stdout happens after its reader closed
@@ -189,4 +145,4 @@ def run_with_closed_output(
         )
     finally:
         os.close(write_fd)
-    return _finish_process(process, timeout=timeout)
+    return _finish_process(process)

@@ -13,13 +13,21 @@ from pubanon import (
     _run,
 )
 from pubanon._cli import _context, _status
+from pubanon._config import stage_repository
 from pubanon._errors import ObservationTimeoutError, PubanonError
-from pubanon._remote import _host
+from pubanon._remote import _host, _stage
+from pubanon._remote._stage import _save_stage
 from pubanon._snapshots import _candidate, _records, _store, _verification
 from pubanon._snapshots._source import PinnedSource, SourceBookmark
 from pubanon._terminal import escape
-from tests._cli import prepare, record_publication, record_published_main, stub_remote
-from tests._git import git_env, remove_tree
+from tests._cli import (
+    PublishedLine,
+    prepare,
+    record_publication,
+    record_published_main,
+    stub_remote,
+)
+from tests._git import git_bytes, git_env, remove_tree
 from tests._setup import configure
 from tests.cli.test_prepare import replacement_context
 
@@ -168,7 +176,7 @@ def test_status_cli_reports_one_publication_and_next_action(
 
 
 @pytest.mark.slow
-def test_status_completed_rewrite_still_requires_cleanup(
+def test_status_completed_rewrite_requires_cleanup(
     tmp_path: Path,
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
@@ -199,8 +207,8 @@ def test_status_completed_rewrite_still_requires_cleanup(
     capsys.readouterr()
     assert _cli.main(['status', '--project', project.name]) == 0
     output = re.sub(r': +', ': ', capsys.readouterr().out)
-    assert 'Replacement preparation completed' in output
-    assert 'local cleanup is pending' in output
+    assert 'Replay is complete' in output
+    assert 'Final verification is pending' in output
     assert 'Prepared snapshot\n' not in output
     assert record.tip not in output
     assert output.rstrip().endswith('Next: pubanon prepare --project=demo --continue')
@@ -479,39 +487,6 @@ def test_status_refuses_missing_store_without_creating_it(
     assert not store.exists()
 
 
-@pytest.mark.parametrize('correction', [False, pytest.param(True, marks=pytest.mark.slow)])
-def test_status_remote_empty_destination_routes_to_restore(
-    tmp_path: Path,
-    make_repo: Callable[..., Path],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-    correction: bool,
-) -> None:
-    source = make_repo(files={'README.md': 'public\n'})
-    if correction:
-        paths, project, _original = replacement_context(tmp_path, source, monkeypatch)
-        assert _cli.main(['prepare', '--project', project.name, '--replace', '--yes']) == 0
-    else:
-        paths, project, record = prepare(tmp_path, source, monkeypatch)
-        record_published_main(paths, project, record)
-    destination = _host.Destination(
-        adapter='github',
-        owner=project.owner,
-        repo=project.repo,
-        url='https://github.com/anonymous-account/public-repo.git',
-        account='anonymous-account',
-        visibility=project.visibility,
-    )
-    stub_remote(monkeypatch, destination, _host.RemoteRefs(None, {}))
-    capsys.readouterr()
-
-    assert _cli.main(['status', '--project', project.name, '--remote']) == 0
-
-    output = capsys.readouterr().out
-    assert output.rstrip().endswith('Next: pubanon repo restore --project=demo --to remote')
-    assert ('Recreating the final repository' in output) is correction
-
-
 def test_status_remote_mismatch_resolves_unknown_publication_first(
     tmp_path: Path,
     make_repo: Callable[..., Path],
@@ -605,6 +580,134 @@ def test_status_remote_refuses_unexpected_destination_branch_with_recovery(
     assert 'remove every destination branch except main' in error
 
 
+def test_status_shows_the_withdrawal_and_routes_to_inspect(
+    published_line: Callable[..., PublishedLine], capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = published_line('3.2.0', None, '3.4.0')
+    kept, first, last = line.commits
+    git_bytes(line.store, 'update-ref', 'refs/tags/stable', kept)
+    git_bytes(line.store, 'update-ref', 'refs/tags/preview', last)
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    prepared = capsys.readouterr().out
+    assert _cli.main(['status', '--project', line.project.name]) == 0
+    status = capsys.readouterr().out
+    for report in (prepared, status):
+        text = re.sub(r': +', ': ', report)
+        assert f'Kept: v3.2.0, stable ({kept[:7]})' in text
+        assert re.search(rf'Withdrawn: {first[:7]} untagged\n +{last[:7]} v3\.4\.0, preview', text)
+        assert f'New: v3.5.0, only parent {kept[:7]}' in text
+        assert text.rstrip().endswith('Next: pubanon inspect --project=demo')
+    assert 'withdraws 2 publications after v3.2.0' in status
+    assert _cli.main(['inspect', '--project', line.project.name]) == 0
+    assert capsys.readouterr().out.rstrip().endswith('Next: pubanon publish --project=demo')
+
+
+def test_status_snapshot_fields_are_concise_and_verbose_adds_provenance(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = make_repo(files={'README.md': 'public\n'})
+    paths, project, record = prepare(tmp_path, source, monkeypatch, version='1.2.3')
+    capsys.readouterr()
+    assert _cli.main(['status', '--project', project.name]) == 0
+    concise = re.sub(r': +', ': ', capsys.readouterr().out)
+    assert concise.startswith('Project demo (direct route)\n')
+    assert 'Prepared: v1.2.3' in concise
+    assert 'since preparation' not in concise
+    assert 'has changed since this snapshot was prepared' not in concise
+    assert record.commit not in concise
+    assert escape((source).as_posix()) not in concise
+    assert '0 replayed' not in concise
+    assert _cli.main(['status', '--project', project.name, '--verbose']) == 0
+    verbose = re.sub(r': +', ': ', capsys.readouterr().out)
+    assert record.pinned.selector_kind == 'ref'
+    assert record.pinned.selector_name is not None
+    assert (
+        f'Source selector: {escape(record.pinned.selector_name)} (unchanged since preparation)'
+        in verbose
+    )
+    assert record.commit in verbose
+    assert record.pinned.commit in verbose
+    assert escape((source).as_posix()) in verbose
+    assert escape((_store.candidate_store_path(paths, project.name)).as_posix()) in verbose
+
+
+@pytest.mark.parametrize(
+    'case',
+    [
+        (
+            ('build',),
+            True,
+            'Staged: the prepared snapshot; status does not check staging CI',
+            'pubanon stage watch',
+        ),
+        ((), True, 'Staged: the prepared snapshot', 'pubanon publish'),
+        (('build',), False, None, 'pubanon inspect'),
+    ],
+)
+def test_status_staged_snapshot_continues_the_staging_route(
+    case: tuple[tuple[str, ...], bool, str | None, str],
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    checks, staged, staged_line, action = case
+    source = make_repo(files={'README.md': 'public\n'})
+    paths, _global_config, project = configure(tmp_path, monkeypatch, source)
+    project = replace(project, publication_route='staged', required_checks=checks)
+    _config.save_project(paths, project)
+    assert _cli.main(['prepare', '--project', 'demo', '--acknowledge-new-paths', '--yes']) == 0
+    record = _records.load_candidate(paths, project.name)
+    assert record is not None
+    commit = _records.candidate_tip(record) if staged else 'f' * 40
+    staging = _stage._StageRecord(commit, project.owner, stage_repository(project))
+    _save_stage(paths, project.name, staging)
+    capsys.readouterr()
+
+    assert _cli.main(['status', '--project', project.name]) == 0
+
+    output = re.sub(r': +', ': ', capsys.readouterr().out)
+    staged_lines = [line.strip() for line in output.splitlines() if 'Staged:' in line]
+    assert staged_lines == ([staged_line] if staged_line else [])
+    assert output.rstrip().splitlines()[-1] == f'Next: {action} --project=demo'
+
+
+@pytest.mark.parametrize('correction', [False, pytest.param(True, marks=pytest.mark.slow)])
+def test_status_remote_empty_destination_routes_to_restore(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    correction: bool,
+) -> None:
+    source = make_repo(files={'README.md': 'public\n'})
+    if correction:
+        paths, project, _original = replacement_context(tmp_path, source, monkeypatch)
+        assert _cli.main(['prepare', '--project', project.name, '--replace', '--yes']) == 0
+    else:
+        paths, project, record = prepare(tmp_path, source, monkeypatch)
+        record_published_main(paths, project, record)
+    destination = _host.Destination(
+        adapter='github',
+        owner=project.owner,
+        repo=project.repo,
+        url='https://github.com/anonymous-account/public-repo.git',
+        account='anonymous-account',
+        visibility=project.visibility,
+    )
+    stub_remote(monkeypatch, destination, _host.RemoteRefs(None, {}))
+    capsys.readouterr()
+
+    assert _cli.main(['status', '--project', project.name, '--remote']) == 0
+
+    output = capsys.readouterr().out
+    assert output.rstrip().endswith('Next: pubanon repo restore --project=demo --to remote')
+    assert ('Recreating the final repository' in output) is correction
+
+
 @pytest.mark.slow
 @pytest.mark.parametrize('selector', ['v1.0.0', 'all'])
 def test_status_replacement_reprepare_preserves_scope_source_and_version(
@@ -644,6 +747,14 @@ def test_status_replacement_reprepare_preserves_scope_source_and_version(
     )
     assert output.count('Next:') == 1
 
+    _config.save_project(paths, replace(project, source_path=make_repo('other-source')))
+    assert _cli.main(['status', '--project', project.name]) == 0
+    output = capsys.readouterr().out
+    assert 'no longer available' in output
+    assert output.rstrip().endswith(
+        f'pubanon prepare --project=demo --replace {selected} --version 1.0.0'
+    )
+
 
 @pytest.mark.slow
 @pytest.mark.parametrize('phase', ['initial', 'replaying', 'exporting', 'awaiting'])
@@ -669,6 +780,12 @@ def test_status_rewrite_progress_is_read_only(
         _records.save_rewrite(paths, project.name, replace(progress, phase='exporting'))
     elif phase == 'awaiting':
         assert progress.pause is not None
+        _config.save_project(paths, replace(project, publication_route='staged'))
+        _save_stage(
+            paths,
+            project.name,
+            _stage._StageRecord(progress.prestate_main, project.owner, stage_repository(project)),
+        )
         conflicts = tuple(
             replace(
                 conflict,
@@ -744,38 +861,6 @@ def test_status_rewrite_progress_is_read_only(
 )
 def test_status_selector_text_escapes_hostile_names(selector: str, label: str) -> None:
     assert _status._selector_text(selector) == f'{label}\\x1b[31m'
-
-
-def test_status_snapshot_fields_are_concise_and_verbose_adds_provenance(
-    tmp_path: Path,
-    make_repo: Callable[..., Path],
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    source = make_repo(files={'README.md': 'public\n'})
-    paths, project, record = prepare(tmp_path, source, monkeypatch, version='1.2.3')
-    capsys.readouterr()
-    assert _cli.main(['status', '--project', project.name]) == 0
-    concise = re.sub(r': +', ': ', capsys.readouterr().out)
-    assert concise.startswith('Project demo (direct route)\n')
-    assert 'Prepared: v1.2.3' in concise
-    assert 'since preparation' not in concise
-    assert 'has changed since this snapshot was prepared' not in concise
-    assert record.commit not in concise
-    assert escape((source).as_posix()) not in concise
-    assert '0 replayed' not in concise
-    assert _cli.main(['status', '--project', project.name, '--verbose']) == 0
-    verbose = re.sub(r': +', ': ', capsys.readouterr().out)
-    assert record.pinned.selector_kind == 'ref'
-    assert record.pinned.selector_name is not None
-    assert (
-        f'Source selector: {escape(record.pinned.selector_name)} (unchanged since preparation)'
-        in verbose
-    )
-    assert record.commit in verbose
-    assert record.pinned.commit in verbose
-    assert escape((source).as_posix()) in verbose
-    assert escape((_store.candidate_store_path(paths, project.name)).as_posix()) in verbose
 
 
 def test_status_summarizes_copies_without_listing_paths(
@@ -886,3 +971,66 @@ def test_status_unknown_outcome_routes_to_resolution_before_invalidation(
     assert 'Snapshot with unknown publish outcome' in output
     assert 'Next: pubanon publish --project=demo --resolve\n' in output
     assert output.rstrip().splitlines()[-1].startswith('Next:')
+
+
+@pytest.mark.parametrize('unknown', [False, True], ids=['retained', 'unknown-outcome'])
+def test_status_withdrawal_keeps_next_action_when_store_is_missing(
+    published_line: Callable[..., PublishedLine], capsys: pytest.CaptureFixture[str], unknown: bool
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    record = line.candidate()
+    if unknown:
+        record = replace(record, state=_records.STATE_UNKNOWN_OUTCOME)
+        _records.save_candidate(line.paths, line.project.name, record)
+    line.store.rename(line.store.with_name('saved-store.git'))
+    capsys.readouterr()
+
+    assert _cli.main(['status', '--project', line.project.name]) == 0
+    output = re.sub(r': +', ': ', capsys.readouterr().out)
+    assert 'Prepared: v3.5.0' in output
+    assert 'Withdrawal details unavailable: cannot read local publication history' in output
+    if unknown:
+        assert 'Snapshot with unknown publish outcome' in output
+        assert output.rstrip().endswith('Next: pubanon publish --project=demo --resolve')
+    else:
+        assert output.rstrip().endswith('Next: pubanon inspect --project=demo')
+    assert line.candidate() == record
+
+
+def test_status_withdrawal_reprepare_advice_names_the_kept_release(
+    published_line: Callable[..., PublishedLine], capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    record = line.candidate()
+    _config.save_project(line.paths, replace(line.project, extra_terms=('new-private-term',)))
+    capsys.readouterr()
+    assert _cli.main(['status', '--project', line.project.name]) == 0
+    assert (
+        capsys.readouterr()
+        .out.rstrip()
+        .endswith(
+            'pubanon discard --project=demo && pubanon prepare --project=demo '
+            f'--withdraw-after v3.2.0 --source {record.pinned.commit} --version 3.5.0'
+        )
+    )
+
+
+def test_status_withdrawal_reprepare_advice_when_pinned_source_is_unavailable(
+    published_line: Callable[..., PublishedLine],
+    make_repo: Callable[..., Path],
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 0
+    _config.save_project(line.paths, replace(line.project, source_path=make_repo('other-source')))
+    capsys.readouterr()
+
+    assert _cli.main(['status', '--project', line.project.name]) == 0
+    output = capsys.readouterr().out
+    assert 'The source commit used to prepare this snapshot is no longer available.' in output
+    assert output.rstrip().endswith(
+        'Next: pubanon discard --project=demo && pubanon prepare --project=demo '
+        '--withdraw-after v3.2.0 --version 3.5.0'
+    )

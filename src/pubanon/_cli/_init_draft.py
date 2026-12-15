@@ -358,6 +358,8 @@ def save(paths: Paths, name: str, draft: Draft) -> None:
         PubanonError: The project data directory cannot be prepared.
         DraftSaveError: Serialization or durable writing fails. A failure after
             replacement reports that the draft may have been saved.
+        KeyboardInterrupt: The write was interrupted before replacing the
+            draft. Earlier saved answers remain in effect.
     """
     payload = _payload(draft)
     _draft(payload)

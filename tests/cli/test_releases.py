@@ -486,6 +486,40 @@ def test_create_reports_the_observed_page_status(
     assert ('rerun the workflow or publish the page on GitHub' in out) is guided
 
 
+def test_edit_refresh_notes_applies_requested_title_when_notes_are_unchanged(
+    configured_project: tuple[_config.Paths, _config.GlobalConfig, _config.ProjectConfig],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _paths, _global, project = configured_project
+    applied: list[str] = []
+
+    def _prepare(
+        _paths: _config.Paths,
+        _g: _config.GlobalConfig,
+        _p: _config.ProjectConfig,
+        request: policy.ReleaseRequest,
+    ) -> policy.ReleaseChange:
+        assert request.refresh_notes
+        assert request.title is not None
+        return replace(_refresh_change(_page(notes='same\n'), b'same\n'), title=request.title)
+
+    def _apply(
+        _paths: _config.Paths,
+        _g: _config.GlobalConfig,
+        _p: _config.ProjectConfig,
+        change: policy.ReleaseChange,
+    ) -> policy._ReleaseResult:
+        applied.append(change.title)
+        return policy._ReleaseResult(_page(notes='same\n'), written=True)
+
+    monkeypatch.setattr(policy, 'prepare_change', _prepare)
+    monkeypatch.setattr(policy, 'apply_change', _apply)
+    argv = ['release', 'edit', 'v1.2.3', '--project', project.name]
+    argv += ['--title', 'New title', '--refresh-notes', '--yes']
+    assert _cli.main(argv) == 0
+    assert applied == ['New title']
+
+
 def test_edit_refresh_notes_changes_nothing_but_explains_link_only_notes(
     configured_project: tuple[_config.Paths, _config.GlobalConfig, _config.ProjectConfig],
     monkeypatch: pytest.MonkeyPatch,
@@ -519,10 +553,12 @@ def test_edit_refresh_notes_changes_nothing_but_explains_link_only_notes(
     ) in capsys.readouterr().out
 
 
+@pytest.mark.parametrize('draft', [False, True])
 def test_edit_refresh_notes_shows_current_and_new_notes(
     configured_project: tuple[_config.Paths, _config.GlobalConfig, _config.ProjectConfig],
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
+    draft: bool,
 ) -> None:
     _paths, _global, project = configured_project
     requests: list[policy.ReleaseRequest] = []
@@ -534,10 +570,10 @@ def test_edit_refresh_notes_shows_current_and_new_notes(
         request: policy.ReleaseRequest,
     ) -> policy.ReleaseChange:
         requests.append(request)
-        return _refresh_change(_page(notes='old'), b'- A thing.\n')
+        return _refresh_change(_page(notes='old', draft=draft), b'- A thing.\n')
 
     def _apply(*_args: object) -> policy._ReleaseResult:
-        return policy._ReleaseResult(_page(notes='- A thing.\n'), written=True)
+        return policy._ReleaseResult(_page(notes='- A thing.\n', draft=draft), written=True)
 
     monkeypatch.setattr(policy, 'prepare_change', _prepare)
     monkeypatch.setattr(policy, 'apply_change', _apply)
@@ -556,34 +592,8 @@ def test_edit_refresh_notes_shows_current_and_new_notes(
         r'New notes:\s+the 1\.2\.3 section of CHANGELOG\.md and a changelog link\n- A thing\.\n',
         rendered,
     )
-    assert 'Release page edited:' in rendered
-
-
-def test_edit_refresh_notes_still_changes_a_requested_title(
-    configured_project: tuple[_config.Paths, _config.GlobalConfig, _config.ProjectConfig],
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _paths, _global, project = configured_project
-    applied: list[str] = []
-
-    def _prepare(*_args: object) -> policy.ReleaseChange:
-        return replace(_refresh_change(_page(notes='same\n'), b'same\n'), title='New title')
-
-    def _apply(
-        _paths: _config.Paths,
-        _g: _config.GlobalConfig,
-        _p: _config.ProjectConfig,
-        change: policy.ReleaseChange,
-    ) -> policy._ReleaseResult:
-        applied.append(change.title)
-        return policy._ReleaseResult(_page(notes='same\n'), written=True)
-
-    monkeypatch.setattr(policy, 'prepare_change', _prepare)
-    monkeypatch.setattr(policy, 'apply_change', _apply)
-    argv = ['release', 'edit', 'v1.2.3', '--project', project.name]
-    argv += ['--title', 'New title', '--refresh-notes', '--yes']
-    assert _cli.main(argv) == 0
-    assert applied == ['New title']
+    marker = ' (draft)' if draft else ''
+    assert f'Release page edited: https://example.invalid/page{marker}\n' in rendered
 
 
 def test_edit_that_changes_nothing_never_writes(
@@ -593,9 +603,15 @@ def test_edit_that_changes_nothing_never_writes(
 ) -> None:
     _paths, _global, project = configured_project
 
-    def _prepare(*_args: object) -> policy.ReleaseChange:
+    def _prepare(
+        _paths: _config.Paths,
+        _g: _config.GlobalConfig,
+        _p: _config.ProjectConfig,
+        request: policy.ReleaseRequest,
+    ) -> policy.ReleaseChange:
+        assert request.title is not None
         return policy.ReleaseChange(
-            'edit', _destination(), 'v1.2.3', 'a' * 40, 'Title', b'old', _page(notes='old')
+            'edit', _destination(), 'v1.2.3', 'a' * 40, request.title, b'old', _page(notes='old')
         )
 
     def _unexpected_apply(*_args: object) -> policy._ReleaseResult:
@@ -644,20 +660,23 @@ def test_list_and_show_use_verified_destination_without_local_publication(
     ) -> _host.Destination:
         return _destination()
 
-    def _list(_dest: _host.Destination, *, limit: int) -> tuple[_host.GitHubRelease, ...]:
-        assert limit == 30
+    def _list(dest: _host.Destination, *, limit: int) -> tuple[_host.GitHubRelease, ...]:
+        assert dest == _destination()
+        assert limit == 7
         return (_page(draft=True, prerelease=True),)
 
-    def _read(_dest: _host.Destination, _tag: str) -> _host.GitHubRelease:
+    def _read(dest: _host.Destination, tag: str) -> _host.GitHubRelease:
+        assert dest == _destination()
+        assert tag == 'v1.2.3'
         return _page(notes='full\n\x1b[31mnotes')
 
     monkeypatch.setattr(_host, 'verify_destination', _verify)
     monkeypatch.setattr(_host, 'list_releases', _list)
     monkeypatch.setattr(_host, 'read_release', _read)
-    assert _cli.main(['release', 'list', '--project', project.name]) == 0
+    assert _cli.main(['release', 'list', '--project', project.name, '--limit', '7']) == 0
     listed = capsys.readouterr().out
     assert 'owner/repo' in listed
-    assert '30' in listed
+    assert re.search(r'Limit:\s+7\b', listed)
     assert 'draft' in listed
     assert 'prerelease' in listed
     assert 'v1.2.3' in listed

@@ -1471,4 +1471,4 @@ def test_read_objects_refuses_damaged_store_inside_ancestor_repository(
     with pytest.raises(PubanonError, match='published object read failed') as error:
         _audit.read_objects(store, [commit])
 
-    assert 'not a git repository' in error.value.render()
+    assert re.match(r'exit status [1-9]\d*\b', error.value.fact or '')

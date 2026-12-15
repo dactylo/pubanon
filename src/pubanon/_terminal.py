@@ -72,6 +72,7 @@ _GUIDANCE_IMPLICIT_PROJECT: ContextVar[str | None] = ContextVar(
 _GUIDANCE_PROJECT: ContextVar[str | None] = ContextVar('guidance_project', default=None)
 _GUIDANCE_WORKFLOW: ContextVar[bool] = ContextVar('guidance_workflow', default=False)
 _NO = frozenset({'n'})
+_SHELL_QUOTE = r"""(?:'[^'\n]*'|"[^"\n]*")"""
 _SHORT_ESCAPE_MAX = 0xFFFF
 _STYLES: dict[_StyleKind, str] = {
     'plain': '',
@@ -128,7 +129,12 @@ def color_context(mode: str) -> Generator[None]:
 
 
 def color_enabled(*, stream: TextIO | None = None) -> bool:
-    """Return whether the scoped color mode enables styling for the destination."""
+    """Return whether the scoped color mode enables styling for the destination.
+
+    Args:
+        stream: Destination to check in automatic mode. `None` uses
+            `sys.stdout`.
+    """
     target = sys.stdout if stream is None else stream
     mode = _COLOR_MODE.get()
     return mode == 'always' or (
@@ -230,31 +236,6 @@ def _read_key(prompt: str) -> str:
     return _read_key_posix(prompt)
 
 
-def _read(prompt: str, *, key: bool = False) -> str:
-    """Read a line or menu key, converting terminal failures to pubanon errors."""
-    if not sys.stdin.isatty():
-        raise _errors.PubanonError(
-            'this step needs an interactive terminal',
-            recovery='rerun in an interactive terminal',
-        )
-    try:
-        if key:
-            return _read_key(prompt)
-        if os.name != 'nt':
-            # Enable editing without retaining answers in process-wide input history.
-            readline.set_auto_history(False)
-            # Readline must not count ANSI color sequences as visible columns.
-            prompt = re.sub(r'\x1b\[[0-9;]*m', '\x01\\g<0>\x02', prompt)
-        return input(prompt)
-    except KeyboardInterrupt:
-        raise _errors.OperationCanceled('Canceled.') from None
-    except _TERMINAL_ERRORS as exc:
-        raise _errors.PubanonError(
-            'this step needs an interactive terminal',
-            recovery='rerun in an interactive terminal',
-        ) from exc
-
-
 def display_check_result(verdict: CheckVerdict) -> str:
     """Render an aggregated check verdict without changing its acceptance rules."""
     if verdict.state != 'unacceptable':
@@ -293,6 +274,36 @@ def escape_lines(text: str) -> list[str]:
     while lines and not lines[-1].strip(' \t'):
         del lines[-1]
     return [escape(line) for line in lines]
+
+
+def interactive_input() -> bool:
+    """Return whether standard input is available and connected to a terminal."""
+    return sys.stdin is not None and sys.stdin.isatty()
+
+
+def _read(prompt: str, *, key: bool = False) -> str:
+    """Read a line or menu key, converting terminal failures to pubanon errors."""
+    if not interactive_input():
+        raise _errors.PubanonError(
+            'this step needs an interactive terminal',
+            recovery='rerun in an interactive terminal',
+        )
+    try:
+        if key:
+            return _read_key(prompt)
+        if os.name != 'nt':
+            # Enable editing without retaining answers in process-wide input history.
+            readline.set_auto_history(False)
+            # Readline must not count ANSI color sequences as visible columns.
+            prompt = re.sub(r'\x1b\[[0-9;]*m', '\x01\\g<0>\x02', prompt)
+        return input(prompt)
+    except KeyboardInterrupt:
+        raise _errors.OperationCanceled('Canceled.') from None
+    except _TERMINAL_ERRORS as exc:
+        raise _errors.PubanonError(
+            'this step needs an interactive terminal',
+            recovery='rerun in an interactive terminal',
+        ) from exc
 
 
 @contextmanager
@@ -400,7 +411,15 @@ def series(items: Sequence[str], conjunction: str = 'and') -> str:
 
 
 def shell_command(*args: str) -> str | None:
-    """Render a shell command only when visible text preserves its arguments."""
+    """Quote arguments for a shell command that can be displayed verbatim.
+
+    Args:
+        *args: Command and argument strings in execution order.
+
+    Returns:
+        Shell-quoted text with literal backslashes preserved, or `None` if
+        terminal escaping would change other characters.
+    """
     command = shlex.join(args)
     visible = command.replace('\\', '')
     return command if escape(visible) == visible else None
@@ -425,9 +444,10 @@ def guidance(text: str) -> str:
         rest = match.group('rest')
         if project == implicit_project:
             quoted = re.escape(shlex.quote(project))
-            rest = re.sub(rf' --project {quoted}(?= |$)', '', rest)
             quoted_option = re.escape(shlex.quote(f'--project={project}'))
-            return command + re.sub(rf' {quoted_option}(?= |$)', '', rest)
+            # Consume quoted text intact so an option inside a title or path stays literal.
+            selection = rf' (?:--project {quoted}|{quoted_option})(?= |$)'
+            return command + re.sub(rf'{selection}|({_SHELL_QUOTE})', r'\1', rest)
         if re.search(r" (?:'--project=|--project(?:=|\s))", rest):
             return command + rest
         option = shell_command(f'--project={project}')
@@ -443,7 +463,7 @@ def guidance(text: str) -> str:
         r'(?P<command>(?<![\w/\\])pubanon (?:'
         + '|'.join(re.escape(command) for command in _PROJECT_COMMANDS)
         + r')(?![\w/-]))'
-        + r'(?P<rest>(?:(?![`;\n,]| then | or | && ).)*)',
+        + rf"""(?P<rest>(?:{_SHELL_QUOTE}|(?!['"`;\n,]| then | or | && ).)*)""",
         _qualify,
         text,
     )
@@ -489,10 +509,12 @@ def diagnostic(error: _errors.PubanonError, *, stream: TextIO | None = None) -> 
 
     Args:
         error: Structured failure with already escaped details.
-        stream: Destination used for terminal detection; defaults to stdout.
+        stream: Destination used for terminal detection. Defaults to stdout.
 
     Returns:
-        A colored headline, indented facts, and a separate next step.
+        A headline styled for the destination, followed by any supplied details
+        and recovery advice. A `PublicationCanceled` error without advice
+        defaults to `pubanon publish`.
     """
     kind = error.diagnostic_kind if isinstance(error, _errors.OperationCanceled) else 'error'
     headline = f'error: {error}' if kind == 'error' else str(error)

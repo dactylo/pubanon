@@ -49,13 +49,13 @@ class HistoryEvidence(NamedTuple):
     Attributes:
         finding: Original deduplicated finding; evidence does not affect its
             digest.
-        commit: Full witness commit ID, or None for a tag without a commit
-            target.
+        commit: Full witness commit ID, or `None` for a tag that does not point
+            directly to a commit in the audited `main` history.
         location: Byte unit and zero-based, end-exclusive matching offsets.
         label: Human-readable location, with byte offsets for binary content.
-        excerpt: Bounded source context, or None for binary content.
+        excerpt: Bounded source context, or `None` for binary content.
         excerpt_span: Character offsets of the matched source in `excerpt`, or
-            None when the byte match cannot be highlighted as text.
+            `None` when the byte match cannot be highlighted as text.
         description: Combined location and context for compact diagnostics.
             Callers escape all evidence for terminal output.
     """
@@ -150,7 +150,7 @@ def _logical_commit_fields(
     """Join LF-delimited continuation records to their owning fields."""
     logical_fields: list[tuple[bytes, bytes]] = []
     problems: list[str] = []
-    current_field: int | None = None
+    current_field = None
     for record in headers.split(b'\n'):
         if record.startswith(b' '):
             if current_field is None:
@@ -315,7 +315,7 @@ def _ordered_audit(
 
 
 def _parent_oids(oid: str, values: Sequence[bytes]) -> tuple[tuple[str, ...], tuple[str, ...]]:
-    """Validate and decode one commit's ordered parent IDs."""
+    """Validate and decode the ordered parent IDs for one commit."""
     parents: list[str] = []
     problems: list[str] = []
     for value in values:
@@ -446,7 +446,7 @@ def _single_header_value(
 
 
 def _parse_commit_headers(oid: str, headers: bytes, identity: bytes) -> _ParsedCommit:
-    """Parse one commit's LF-delimited header records."""
+    """Parse the LF-delimited header records for one commit."""
     logical_fields, field_problems = _logical_commit_fields(oid, headers)
     problems = list(field_problems)
 
@@ -460,7 +460,7 @@ def _parse_commit_headers(oid: str, headers: bytes, identity: bytes) -> _ParsedC
         if name not in _STRUCTURAL_HEADER_FIELDS
     )
 
-    tree: str | None = None
+    tree = None
     raw_tree, tree_problem = _single_header_value(oid, 'tree', trees)
     if tree_problem is not None:
         problems.append(tree_problem)
@@ -558,7 +558,7 @@ def _tag_audit(
 def _topology_problems(
     commits: Sequence[str],
     parsed: Mapping[str, _ParsedCommit],
-    tip: str,
+    tip: str | None,
 ) -> tuple[str, ...]:
     """Classify deviations from one complete tip-to-root commit chain."""
     if not commits:
@@ -627,11 +627,13 @@ def _walk_history(
 
 
 def changed_entries(old: Snapshot, new: Snapshot) -> Snapshot:
-    """Return complete new or changed entries for one old-to-new tree comparison.
+    """Compare snapshot entries by path, contents, kind and mode.
 
-    Paths, bytes, kinds, and modes all participate in equality. Deletions have
-    no new content to gate; renames include the complete entry at the new path.
-    Unchanged entries remain historical exposure, even in rewritten commits.
+    Unchanged entries remain historical exposure even in rewritten commits.
+
+    Returns:
+        Complete new or changed entries in the order of `new`. Renames include
+        the entry at the new path. Deletions contribute no entry.
     """
     previous = {entry.path: entry for entry in old}
     return tuple(entry for entry in new if previous.get(entry.path) != entry)
@@ -741,7 +743,8 @@ def read_objects(
         queries: Full ASCII object IDs in request order.
 
     Returns:
-        Object type and raw contents for each ID, or None for missing objects.
+        Object type and raw contents for each ID, or `None` for missing
+        objects.
 
     Raises:
         PubanonError: Git fails or returns inconsistent batch data.
@@ -776,7 +779,7 @@ def audit_history_pair(  # noqa: PLR0913, PLR0917
     rules: Mapping[RuleClass, Collection[str]],
     identity: str,
     *,
-    tip: str,
+    tip: str | None,
 ) -> tuple[HistoryAudit, HistoryAudit]:
     """Audit full history and one focused projection through one object walk.
 
@@ -795,8 +798,8 @@ def audit_history_pair(  # noqa: PLR0913, PLR0917
         rules: Reusable current term collections grouped by rule class.
         identity: Expected publication identity in `name <email>` form.
 
-        tip: Published main tip naming the first commit in `commits`; every tag
-            target must belong to that main history.
+        tip: First published commit in `commits`, or None when main is absent.
+            Every tag target must belong to main history.
 
     Returns:
         A `(full, focused)` tuple of audits, each containing deduplicated,
@@ -899,7 +902,7 @@ def audit_history(  # noqa: PLR0913, PLR0917
     rules: Mapping[RuleClass, Collection[str]],
     identity: str,
     *,
-    tip: str,
+    tip: str | None,
 ) -> HistoryAudit:
     """Audit published objects against current content and identity rules.
 
@@ -917,8 +920,8 @@ def audit_history(  # noqa: PLR0913, PLR0917
         tags: Published tag names mapped to direct object IDs.
         rules: Reusable current term collections grouped by rule class.
         identity: Expected publication identity in `name <email>` form.
-        tip: Published main tip naming the first commit in `commits`; every tag
-            target must belong to that main history.
+        tip: First published commit in `commits`, or None when main is absent.
+            Every tag target must belong to main history.
 
     Returns:
         The full audit: deduplicated, sorted content findings followed by

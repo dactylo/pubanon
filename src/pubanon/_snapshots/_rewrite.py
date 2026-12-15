@@ -18,6 +18,7 @@ from pubanon._snapshots import (
     _source,
     _store,
     _verification,
+    _withdrawals,
 )
 from pubanon._snapshots._records import (
     CandidateRecord,
@@ -113,6 +114,14 @@ def _remove_completed_rewrite_record(paths: Paths, project: str) -> None:
         ) from exc
 
 
+def _save_progress(
+    paths: Paths, project: str, record: CandidateRecord, progress: RewriteRecord
+) -> None:
+    """Refuse withdrawn tag moves before retaining any replay decision."""
+    _withdrawals.refuse_withdrawn_candidate(paths, project, record)
+    _records.save_rewrite(paths, project, progress)
+
+
 def _source_entry(
     paths: Paths, project: str, old: str, new: str, resolutions: tuple[Resolution, ...]
 ) -> ReplayEntry:
@@ -173,13 +182,17 @@ def _retain_pause(store: Path, progress: RewriteRecord) -> None:
 
 
 def _replay_loop(
-    paths: Paths, g: GlobalConfig, p: ProjectConfig, progress: RewriteRecord
+    paths: Paths,
+    g: GlobalConfig,
+    p: ProjectConfig,
+    record: CandidateRecord,
+    progress: RewriteRecord,
 ) -> RewriteRecord:
     """Append durable completed steps until the chain finishes or exports a pause."""
     store = _store.candidate_store_path(paths, p.name)
     while len(progress.replayed) < len(progress.descendants):
-        resolutions: tuple[Resolution, ...] = ()
-        tree: str | None = None
+        resolutions = ()
+        tree = None
         if progress.phase == 'replaying':
             _clear_pause(paths, p.name, store)
             merged = _merge(store, progress)
@@ -191,7 +204,7 @@ def _replay_loop(
                     _conflicts.expand_conflicts(store, merged),
                 )
                 progress = replace(progress, phase='exporting', pause=pause)
-                _records.save_rewrite(paths, p.name, progress)
+                _save_progress(paths, p.name, record, progress)
         if progress.phase in {'exporting', 'awaiting'}:
             _retain_pause(store, progress)
             if progress.pause is None:
@@ -199,7 +212,7 @@ def _replay_loop(
             directory = _records.rewrite_directory(paths, p.name)
             if progress.phase == 'exporting':
                 _conflicts.export_conflicts(store, directory, progress.pause)
-                _records.save_rewrite(paths, p.name, replace(progress, phase='awaiting'))
+                _save_progress(paths, p.name, record, replace(progress, phase='awaiting'))
                 return progress
             tree, resolutions = _conflicts.read_resolutions(store, directory, progress.pause)
         if tree is None:
@@ -212,7 +225,7 @@ def _replay_loop(
         progress = replace(
             progress, replayed=(*progress.replayed, entry), phase='replaying', pause=None
         )
-        _records.save_rewrite(paths, p.name, progress)
+        _save_progress(paths, p.name, record, progress)
         _clear_pause(paths, p.name, store)
     return progress
 
@@ -224,12 +237,14 @@ def continue_rewrite(
 
     The caller holds the project lock. An incomplete returned candidate has a
     durable awaiting-resolution record and export. Calling while awaiting
-    validates user decisions; calling while exporting only restores the export.
+    validates user decisions. Calling while exporting only restores the export.
     No source lookup or host operation is performed.
 
     Raises:
         PubanonError: Saved progress, current configuration or gates, conflict
             decisions, replay, or cleanup fails.
+        KeyboardInterrupt: A progress, conflict export or candidate write was
+            interrupted. The retained ref can be ahead of saved progress.
     """
     record = _records.load_candidate(paths, p.name)
     progress = _records.load_rewrite(paths, p.name)
@@ -253,32 +268,35 @@ def continue_rewrite(
             or progress.descendants != tuple(entry.old for entry in record.replayed)
         ):
             raise PubanonError('rewrite record conflicts with completed snapshot')
-        _verification.verify_retained_candidate(paths, g, p, record, env=env, recovery=recovery)
+        _withdrawals.refuse_withdrawn_candidate(paths, p.name, record)
+        _verification.verify_retained_candidate(paths, g, p, record, env=env)
         _clear_pause(paths, p.name, store)
         _remove_completed_rewrite_record(paths, p.name)
         return record
     if progress is None:
         if record.prestate_main is None:
             raise PubanonError('rewrite publication base is missing')
-        descendants = _candidate.replacement_descendants(
-            store, record.replaces, record.prestate_main
-        )
+        descendants = _store.replacement_descendants(store, record.replaces, record.prestate_main)
         progress = RewriteRecord(
             record.commit, record.replaces, record.prestate_main, descendants, 'replaying'
         )
-        _records.save_rewrite(paths, p.name, progress)
+        _save_progress(paths, p.name, record, progress)
+    else:
+        # A saved replay may predate the destination's withdrawal history.
+        _withdrawals.refuse_withdrawn_candidate(paths, p.name, record)
     anchor = _verification.verify_rewrite_progress(paths, p.name, record, progress)
     base = progress.replayed[-1].new if progress.replayed else record.commit
     if anchor != base:
         _update_ref(store, _candidate.CANDIDATE_REF, base, anchor)
-    progress = _replay_loop(paths, g, p, progress)
+    progress = _replay_loop(paths, g, p, record, progress)
     if progress.phase == 'exporting':
         return record
     _clear_pause(paths, p.name, store)
     complete = _complete(record, progress)
+    _withdrawals.refuse_withdrawn_candidate(paths, p.name, complete)
     # Save completed replay first so a failed proof remains resumable with prepare --continue.
     _records.save_candidate(paths, p.name, complete)
-    _verification.verify_retained_candidate(paths, g, p, complete, env=env, recovery=recovery)
+    _verification.verify_retained_candidate(paths, g, p, complete, env=env)
     _remove_completed_rewrite_record(paths, p.name)
     return complete
 
@@ -286,15 +304,22 @@ def continue_rewrite(
 def resolve_replacement(
     paths: Paths, project: str, selector: str
 ) -> tuple[str, Literal['one', 'all']]:
-    """Resolve the local history grammar and require current main ancestry.
+    """Resolve a replacement selector on the current published main line.
 
-    `all` selects current main and requests a fresh root; every other selector
-    preserves the exact selected publication for a one-publication correction.
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        selector: `all` for a fresh root, or `latest`, a release tag or a
+            commit prefix for a correction. Locally deleted entries still
+            reachable on the published line can be selected.
+
+    Returns:
+        The current tip and `all`, or the selected commit ID and `one`.
 
     Raises:
-        PubanonError: Publication history is unavailable, the selector is
-            unknown or ambiguous, or the selected commit is outside linear main
-            ancestry.
+        PubanonError: Published history is unavailable, the selector is unknown
+            or ambiguous, or the selected commit is outside the linear ancestry
+            of main.
     """
     main, _ = _candidate.published_refs(paths, project)
     if main is None:
@@ -304,5 +329,5 @@ def resolve_replacement(
         if selector == 'all'
         else _history.select_publication(paths, project, selector, include_deleted=True).commit
     )
-    _candidate.replacement_descendants(_store.candidate_store_path(paths, project), selected, main)
+    _store.replacement_descendants(_store.candidate_store_path(paths, project), selected, main)
     return selected, 'all' if selector == 'all' else 'one'

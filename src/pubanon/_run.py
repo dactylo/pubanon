@@ -121,7 +121,8 @@ def run_credential_child(
     Args:
         args: Git arguments after the executable and optional repository
             selector.
-        cwd: Repository selected with Git's `-C` option, or no repository.
+        cwd: Directory selected with `-C`. `None` omits `-C` and inherits the
+            current directory.
         env_extra: Explicit child-environment additions or overrides.
         timeout: Optional maximum child duration in seconds.
         operation: Safe operation label supplied by the transport owner.
@@ -170,7 +171,8 @@ def run_git(  # noqa: PLR0913
     Args:
         args: Git arguments after the executable and optional repository
             selector.
-        cwd: Repository selected with Git's `-C` option, or no repository.
+        cwd: Directory selected with `-C`. `None` omits `-C` and inherits the
+            current directory.
 
         input_bytes: Optional bytes provided on standard input.
         env_extra: Explicit child-environment additions or overrides.

@@ -10,7 +10,7 @@ from typing import Literal
 from pubanon import _changelog, _config, _gate
 from pubanon._errors import ObservationTimeoutError, OperationCanceled, PubanonError
 from pubanon._remote import _host
-from pubanon._snapshots import _candidate, _records, _store
+from pubanon._snapshots import _candidate, _records, _store, _withdrawals
 from pubanon._terminal import (
     display_path,
     escape,
@@ -28,6 +28,11 @@ _DRAFT_GUIDANCE = (
     'page on GitHub.'
 )
 _EXCERPT_LIMIT = 120
+_RELEASE_TIMING_NOTE = (
+    "When the public repository's CI passes, your release workflow uploads the package and "
+    'publishes this page without waiting. To check the run first, see "Require upload approval" '
+    'in the guide.'
+)
 _TERM_KINDS = {
     _gate.RuleClass.IDENTITY_CRITICAL: 'sensitive term',
     _gate.RuleClass.HYGIENE: 'policy term',
@@ -69,10 +74,11 @@ class _PlannedPage:
 
 @dataclass(frozen=True)
 class ReleaseChange:
-    """Retain the exact gated release change for confirmation and execution.
+    """Retain the exact release metadata for confirmation and execution.
 
     Instances returned by `prepare_change` are applied under the same project
-    lock and configuration. Notes retain the checked UTF-8 bytes.
+    lock and configuration. Content rules apply to writes. Reusing a matching
+    page skips those checks. Notes retain the exact UTF-8 bytes.
 
     Attributes:
         operation: Whether to create, edit, or reuse a matching page.
@@ -84,7 +90,7 @@ class ReleaseChange:
         previous: Previewed page for edit or a matching existing page;
             `None` for a new creation.
         notes_file: Supplied notes path retained for creation recovery.
-        origin: Where rendered notes came from; None when an edit supplies or
+        origin: Where rendered notes came from; `None` when an edit supplies or
             keeps the notes.
         title_override: Explicit supplied title retained for creation recovery.
         draft: Whether a creation requests a draft page. A matching published
@@ -109,7 +115,7 @@ class ReleaseChange:
 class _PageOutcome:
     """Describe completed page work after verified Git publication."""
 
-    kind: Literal['none', 'created', 'existing', 'kept']
+    kind: Literal['none', 'created', 'existing', 'kept', 'updated']
     url: str | None
     draft: bool = False
 
@@ -119,26 +125,32 @@ class PagePlan:
     """Retain the page action approved alongside a publication.
 
     Attributes:
-        action: No page work, retain an existing page, or create a page.
+        action: No page work, retain an existing page, create a page, or update
+            a replaced version's notes.
         reason: Why this action was selected.
         tag: Unique publication tag, when one is available.
         candidates: Ambiguous strict version tags at the correction commit.
-        existing: Existing page retained without modification.
-        change: Retained request content for creation or a matching keep;
-            its notes path remains available for recovery.
+        existing: Existing page, retained or about to have its notes updated.
+        change: Retained request content for creation, a notes update, or a
+            matching keep; its notes path remains available for recovery.
         project: Registered project for qualified recovery commands.
         waiting: Lower strict version tags whose pages are still drafts, in
             version order; only creation plans list them.
+        skipped_correction: Page work was skipped for a corrected version whose
+            page may need a notes update.
     """
 
-    action: Literal['none', 'keep', 'create']
-    reason: Literal['untagged', 'ambiguous', 'skipped', 'disabled', 'exists', 'matches', 'new']
+    action: Literal['none', 'keep', 'create', 'update']
+    reason: Literal[
+        'untagged', 'ambiguous', 'skipped', 'disabled', 'exists', 'matches', 'new', 'outdated'
+    ]
     tag: str | None = None
     candidates: tuple[str, ...] = ()
     existing: _host.GitHubRelease | None = None
     change: ReleaseChange | None = None
     project: str = ''
     waiting: tuple[str, ...] = ()
+    skipped_correction: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,8 +158,9 @@ class PageRequest:
     """Hold invocation overrides for publication page planning.
 
     Attributes:
-        skip: Suppress all page work, including lookup.
-        notes: Exact UTF-8 notes bytes; None uses configured defaults.
+        skip: Skip optional page planning. Immutable tag checks and deletion of
+            withdrawn pages still apply.
+        notes: Exact UTF-8 notes bytes; `None` uses configured defaults.
         notes_file: Source path for supplied bytes, retained for recovery.
         requested: Create a page even when release pages are off for the
             project.
@@ -178,13 +191,15 @@ class ReleaseRequest:
     Attributes:
         operation: Explicit create or edit, never an upsert.
         tag: Existing strict `vX.Y.Z` publication tag.
-        title: Nonempty supplied title, or `None` to retain an edit title or
-            default a new page's title to its tag.
+        title: One nonempty line. With `None`, edits keep the current title and
+            creation uses the configured title template or, by default, the
+            tag.
         notes: Supplied UTF-8 bytes, or `None` for creation defaults or to
             retain edit notes; empty bytes explicitly clear them.
         notes_file: Source path for supplied notes bytes, when applicable.
         refresh_notes: For an edit, replace the notes with the ones page
-            creation would render now from the changelog at the tag.
+            creation would render now from the changelog at the tag. Cannot be
+            combined with supplied notes.
     """
 
     operation: Literal['create', 'edit']
@@ -208,10 +223,8 @@ def _command(project: str, *args: str) -> str:
     return project_command(project, *args, f'--project={project}')
 
 
-def _differences(page: _host.GitHubRelease | None, change: ReleaseChange) -> tuple[str, ...]:
+def _differences(page: _host.GitHubRelease, change: ReleaseChange) -> tuple[str, ...]:
     """Name each requested field that differs; a requested draft may already be published."""
-    if page is None:
-        return ('page',)
     previous = change.previous
     expected = (
         change.tag,
@@ -268,14 +281,24 @@ def _conflict_error(
     p: _config.ProjectConfig, page: _host.GitHubRelease, change: ReleaseChange
 ) -> _PageConflictError:
     """Describe a different existing page and point to inspection or editing."""
+    differences = _differences(page, change)
+    recovery = [_command(p.name, 'release', 'show', change.tag)]
+    options: list[str] = []
+    if 'title' in differences:
+        options.append(f'--title={change.title}')
+    if 'notes' in differences:
+        if change.notes_file is None:
+            options.append('--refresh-notes')
+        else:
+            options.extend(('--notes-file', str(change.notes_file.absolute())))
+    if options:
+        recovery.append(_command(p.name, 'release', 'edit', change.tag, *options))
+    if 'draft' in differences or 'prerelease' in differences:
+        recovery.append('review the draft and prerelease settings on GitHub')
     return _PageConflictError(
         'release page already exists with different content or status',
         fact=_difference_report(page, change),
-        recovery=(
-            _command(p.name, 'release', 'show', change.tag)
-            + '\n'
-            + _command(p.name, 'release', 'edit', change.tag)
-        ),
+        recovery='\n'.join(recovery),
     )
 
 
@@ -440,8 +463,10 @@ def _validate_release_request(request: ReleaseRequest) -> None:
         and not request.refresh_notes
     ):
         raise PubanonError('release edit requires a title or notes')
-    if request.title == '':
-        raise PubanonError('release title must not be empty')
+    if request.title is not None and (
+        not request.title.strip() or '\r' in request.title or '\n' in request.title
+    ):
+        raise PubanonError('release page title must be one nonempty line')
 
 
 def _verify_publication(
@@ -449,10 +474,14 @@ def _verify_publication(
     g: _config.GlobalConfig,
     p: _config.ProjectConfig,
     tag: str,
+    *,
+    writing_page: bool = False,
 ) -> tuple[_host.Destination, str]:
     """Resolve published refs without treating a prepared candidate as proof."""
     candidate = _records.load_candidate(paths, p.name)
     _candidate.require_known_outcome(candidate)
+    if writing_page:
+        _withdrawals.refuse_withdrawn_release(paths, p.name, p.owner, p.repo, tag)
     if not _store.candidate_store_path(paths, p.name).is_dir():
         raise PubanonError(
             'no saved published history was found',
@@ -519,7 +548,7 @@ def _verify_result(
 
 
 def _version_key(tag: str) -> tuple[int, ...] | None:
-    """Return a strict `vX.Y.Z` tag's numeric version for ordering, or None."""
+    """Return a strict `vX.Y.Z` tag's numeric version for ordering, or `None`."""
     version = _changelog.version_from_tag(tag)
     return None if version is None else _changelog.version_key(version)
 
@@ -543,15 +572,25 @@ def _creation_scan(
     return current, not higher
 
 
-def _waiting_drafts(pages: tuple[_host.GitHubRelease, ...], tag: str) -> tuple[str, ...]:
+def _waiting_drafts(
+    pages: tuple[_host.GitHubRelease, ...], tag: str, record: _records.CandidateRecord
+) -> tuple[str, ...]:
     """Return lower strict-version tags whose pages are still drafts, oldest first."""
     current = _version_key(tag)
     if current is None:
         return ()
+    removed: set[str] = (
+        record.prestate_tags.keys() - _records.candidate_poststate(record)[1]
+        if record.replace_scope == 'withdraw'
+        else set()
+    )
     waiting = {
         page.tag: key
         for page in pages
-        if page.draft and (key := _version_key(page.tag)) is not None and key < current
+        if page.draft
+        and page.tag not in removed
+        and (key := _version_key(page.tag)) is not None
+        and key < current
     }
     return tuple(sorted(waiting, key=waiting.__getitem__))
 
@@ -575,9 +614,9 @@ def changelog_report(changelog: str, data: bytes | None, template: str | None) -
 
     Args:
         changelog: Changelog path in the source.
-        data: The changelog's bytes in the source's current commit, or None
+        data: The changelog's bytes in the source's current commit, or `None`
             when there is no such regular file.
-        template: Saved `changelog_heading`, or None for the built-in rule.
+        template: Saved `changelog_heading`, or `None` for the built-in rule.
 
     Returns:
         Escaped report lines, ending with any indented hints.
@@ -604,7 +643,7 @@ def notes_source(origin: _NotesOrigin | None, notes_file: Path | None) -> str:
     """Name where notes came from, already escaped, for a preview.
 
     Args:
-        origin: Rendered notes origin, or None for notes an edit supplies or
+        origin: Rendered notes origin, or `None` for notes an edit supplies or
             keeps.
         notes_file: Supplied notes path, when there is one.
 
@@ -642,7 +681,7 @@ def page_status(
         tag: Published version tag to look up without any write.
 
     Returns:
-        Hosted page, or None only after a successful absent-page lookup.
+        Hosted page, or `None` only after a successful absent-page lookup.
 
     Raises:
         PubanonError: Publication verification or page lookup failed.
@@ -705,6 +744,30 @@ def recorded_destination(record: _records.CandidateRecord) -> _host.Destination:
         url=_host.repository_url(recorded.owner, recorded.repo),
         account=recorded.account,
         visibility=recorded.visibility,
+    )
+
+
+def _notes_update(
+    record: _records.CandidateRecord,
+    page: _host.GitHubRelease,
+    notes: _PlannedPage,
+    *,
+    project: str,
+) -> PagePlan:
+    """Plan the gated notes edit that brings a replaced version's page up to date."""
+    change = ReleaseChange(
+        'edit',
+        recorded_destination(record),
+        page.tag,
+        record.commit,
+        page.title,
+        notes.notes,
+        page,
+        notes_file=notes.notes_file,
+        origin=notes.origin,
+    )
+    return PagePlan(
+        'update', 'outdated', tag=page.tag, existing=page, change=change, project=project
     )
 
 
@@ -780,7 +843,7 @@ def show_notes_warning(origin: _NotesOrigin | None) -> None:
     """Print why notes only link to the changelog, followed by any hints.
 
     Args:
-        origin: Rendered notes origin, or None when notes were not rendered.
+        origin: Rendered notes origin, or `None` when notes were not rendered.
     """
     if origin is None or not origin.warning:
         return
@@ -803,6 +866,30 @@ def _show_creation(
     show_notes_warning(change.origin)
 
 
+def _show_notes_update(page: _host.GitHubRelease, change: ReleaseChange) -> None:
+    """Show a replaced version's current page notes and the notes that replace them."""
+    status = 'draft' if page.draft else 'published'
+    output(field('Release page', f'update notes of existing page ({status}) {escape(page.url)}'))
+    output(field('Current notes', ''))
+    for line in page.notes.split('\n'):
+        output(escape(line))
+    output(field('New notes', notes_source(change.origin, change.notes_file)))
+    for line in change.notes.decode('utf-8').split('\n'):
+        output(escape(line))
+    show_notes_warning(change.origin)
+
+
+def _show_planned_creation(
+    change: ReleaseChange, waiting: tuple[str, ...], *, published: bool
+) -> None:
+    """Show a creation, lower drafts still waiting, and when a public draft goes live."""
+    _show_creation(change, draft=change.draft)
+    if waiting:
+        output(_waiting_warning(waiting), kind='warning')
+    if change.draft and change.destination.visibility == 'public' and not published:
+        output(_RELEASE_TIMING_NOTE, kind='note')
+
+
 def create_command(
     project: str, tag: str, *, title: str | None = None, notes_file: Path | None = None
 ) -> str:
@@ -819,7 +906,7 @@ def create_command(
     """
     args = ['release', 'create', tag]
     if title is not None:
-        args.extend(('--title', title))
+        args.extend((f'--title={title}',) if title.startswith('-') else ('--title', title))
     if notes_file is not None:
         args.extend(('--notes-file', str(notes_file.absolute())))
     return _command(project, *args)
@@ -845,103 +932,15 @@ def _inactive_page_plan(
             )
         return PagePlan('none', 'ambiguous', candidates=tags, project=p.name)
     tag = next(iter(tags))
-    if request.skip:
-        return PagePlan('none', 'skipped', tag=tag, project=p.name)
-    if request.notes is None and not request.requested and not _config.release_pages_enabled(p):
-        return PagePlan('none', 'disabled', tag=tag, project=p.name)
+    if request.skip or (option is None and not _config.release_pages_enabled(p)):
+        return PagePlan(
+            'none',
+            'skipped' if request.skip else 'disabled',
+            tag=tag,
+            project=p.name,
+            skipped_correction=record.replaces is not None and record.replace_scope != 'withdraw',
+        )
     return None
-
-
-def _render_page(
-    paths: _config.Paths,
-    p: _config.ProjectConfig,
-    tag: str,
-    commit: str,
-    *,
-    request: ReleaseRequest | None = None,
-) -> _PlannedPage:
-    """Render release page metadata from settings and the published tree."""
-    version = _changelog.version_from_tag(tag)
-    if version is None:
-        raise PubanonError('release page requires a strict vX.Y.Z tag')
-    settings = p.release_page or _config.ReleasePageSettings()
-    title = request.title if request is not None else None
-    notes = request.notes if request is not None else None
-    template = settings.notes
-    used = _template_fields(template) if template is not None else frozenset[str]()
-    needs_changelog = notes is None and (template is None or bool(used & _CHANGELOG_FIELDS))
-    wants_section = notes is None and (
-        'changelog_section' in used
-        if template is not None
-        else _config.changelog_sections_enabled(p)
-    )
-    path = settings.changelog_path
-    data: bytes | None = None
-    changelog_url = ''
-    if needs_changelog:
-        data = _read_changelog(paths, p, commit, used)
-        if data is not None:
-            changelog_url = _host.blob_url(p.owner, p.repo, tag, path)
-    lookup = (
-        _changelog.find_section(data, version, settings.changelog_heading)
-        if wants_section and data is not None
-        else None
-    )
-
-    rendered_title = (
-        title
-        if title is not None
-        else (settings.title or '{tag}').format_map({'tag': tag, 'version': version})
-    )
-    # A supplied title is either the user's (checked nonempty) or an existing page's, which may be
-    # empty; only a title rendered from configuration must be nonempty here.
-    if (
-        (title is None and not rendered_title.strip())
-        or '\r' in rendered_title
-        or '\n' in rendered_title
-    ):
-        raise PubanonError('release page title must be one nonempty line')
-
-    if notes is not None:
-        rendered_notes, origin = notes, _NotesOrigin('file')
-    elif template is not None:
-        if lookup is not None and lookup.section is None:
-            raise PubanonError(
-                'release_page.notes uses {changelog_section}, but '
-                + _missing_reason(lookup, path, version),
-                fact='\n'.join(
-                    _changelog_hints(lookup.near_misses, lookup.suggestion, version=version)
-                )
-                or None,
-                recovery=f'add or correct the {version} section, use a notes file, '
-                'or remove {changelog_section} from release_page.notes',
-            )
-        content = template.format_map(
-            {
-                'tag': tag,
-                'version': version,
-                'changelog_url': changelog_url,
-                'changelog_section': (lookup.section or '') if lookup is not None else '',
-            }
-        ).rstrip('\r\n')
-        rendered_notes = (content + '\n').encode('utf-8') if content else b''
-        origin = _NotesOrigin('template')
-    elif data is None:
-        rendered_notes, origin = b'', _NotesOrigin('empty')
-    elif lookup is not None and lookup.section is not None:
-        rendered_notes = (
-            f'{lookup.section}\n\nSee the [changelog]({changelog_url}) for all versions.\n'
-        ).encode()
-        origin = _NotesOrigin('section', path, version)
-    else:
-        rendered_notes = f'See the [changelog]({changelog_url}).\n'.encode()
-        origin = _link_origin(lookup, path, version)
-    return _PlannedPage(
-        rendered_title,
-        rendered_notes,
-        request.notes_file if request is not None else None,
-        origin,
-    )
 
 
 def apply_change(
@@ -1016,6 +1015,156 @@ def apply_change(
     return _ReleaseResult(result, written=True)
 
 
+def edit_command(project: str, tag: str, *, notes_file: Path | None = None) -> str:
+    """Render project-qualified recovery that sets a page's notes.
+
+    Args:
+        project: Registered project name.
+        tag: Published tag whose page exists.
+        notes_file: Supplied notes file to reuse, rendered as an absolute path;
+            without one, the notes are rendered again from the published tree.
+
+    Returns:
+        Shell-safe recovery command, or escaped manual guidance.
+    """
+    option = (
+        ('--notes-file', str(notes_file.absolute()))
+        if notes_file is not None
+        else ('--refresh-notes',)
+    )
+    return _command(project, 'release', 'edit', tag, *option)
+
+
+def _render_page(
+    paths: _config.Paths,
+    p: _config.ProjectConfig,
+    tag: str,
+    commit: str,
+    *,
+    request: ReleaseRequest | None = None,
+) -> _PlannedPage:
+    """Render release page metadata from settings and the published tree."""
+    version = _changelog.version_from_tag(tag)
+    if version is None:
+        raise PubanonError('release page requires a strict vX.Y.Z tag')
+    settings = p.release_page or _config.ReleasePageSettings()
+    title = request.title if request is not None else None
+    notes = request.notes if request is not None else None
+    template = settings.notes
+    used = _template_fields(template) if template is not None else frozenset[str]()
+    needs_changelog = notes is None and (template is None or bool(used & _CHANGELOG_FIELDS))
+    wants_section = notes is None and (
+        'changelog_section' in used
+        if template is not None
+        else _config.changelog_sections_enabled(p)
+    )
+    path = settings.changelog_path
+    data = None
+    changelog_url = ''
+    if needs_changelog:
+        data = _read_changelog(paths, p, commit, used)
+        if data is not None:
+            changelog_url = _host.blob_url(p.owner, p.repo, tag, path)
+    lookup = (
+        _changelog.find_section(data, version, settings.changelog_heading)
+        if wants_section and data is not None
+        else None
+    )
+
+    rendered_title = (
+        title
+        if title is not None
+        else (settings.title or '{tag}').format_map({'tag': tag, 'version': version})
+    )
+    # A supplied title is either the user's (checked nonempty) or an existing page's, which may be
+    # empty; only a title rendered from configuration must be nonempty here.
+    if (
+        (title is None and not rendered_title.strip())
+        or '\r' in rendered_title
+        or '\n' in rendered_title
+    ):
+        raise PubanonError('release page title must be one nonempty line')
+
+    if notes is not None:
+        rendered_notes, origin = notes, _NotesOrigin('file')
+    elif template is not None:
+        if lookup is not None and lookup.section is None:
+            raise PubanonError(
+                'release_page.notes uses {changelog_section}, but '
+                + _missing_reason(lookup, path, version),
+                fact='\n'.join(
+                    _changelog_hints(lookup.near_misses, lookup.suggestion, version=version)
+                )
+                or None,
+                recovery=f'add or correct the {version} section, use a notes file, '
+                'or remove {changelog_section} from release_page.notes',
+            )
+        content = template.format_map(
+            {
+                'tag': tag,
+                'version': version,
+                'changelog_url': changelog_url,
+                'changelog_section': (lookup.section or '') if lookup is not None else '',
+            }
+        ).rstrip('\r\n')
+        rendered_notes = (content + '\n').encode('utf-8') if content else b''
+        origin = _NotesOrigin('template')
+    elif data is None:
+        rendered_notes, origin = b'', _NotesOrigin('empty')
+    elif lookup is not None and lookup.section is not None:
+        rendered_notes = (
+            f'{lookup.section}\n\nSee the [changelog]({changelog_url}) for all versions.\n'
+        ).encode()
+        origin = _NotesOrigin('section', path, version)
+    else:
+        rendered_notes = f'See the [changelog]({changelog_url}).\n'.encode()
+        origin = _link_origin(lookup, path, version)
+    return _PlannedPage(
+        rendered_title,
+        rendered_notes,
+        request.notes_file if request is not None else None,
+        origin,
+    )
+
+
+def _outdated_notes(
+    paths: _config.Paths,
+    p: _config.ProjectConfig,
+    record: _records.CandidateRecord,
+    request: PageRequest,
+    page: _host.GitHubRelease,
+) -> _PlannedPage | None:
+    """Render a replaced version's notes, or `None` when its page already has them."""
+    rendered = _render_page(
+        paths,
+        p,
+        page.tag,
+        record.commit,
+        request=ReleaseRequest('edit', page.tag, page.title, request.notes, request.notes_file),
+    )
+    return None if rendered.notes == page.notes.encode('utf-8') else rendered
+
+
+def _page_recovery(project: str, tag: str, notes_file: Path | None = None) -> str:
+    """Offer the appropriate command whether or not the page exists."""
+    return (
+        f'If the page is missing, run {create_command(project, tag, notes_file=notes_file)}\n'
+        f'To update existing notes, run {edit_command(project, tag, notes_file=notes_file)}'
+    )
+
+
+def _unfinished_page(
+    p: _config.ProjectConfig, plan: PagePlan, tag: str, *, uncertain: bool
+) -> tuple[str, str]:
+    """Describe page work left unfinished after publication and the command that finishes it."""
+    notes_file = plan.change.notes_file if plan.change is not None else None
+    if plan.action == 'update':
+        message = 'notes may not have been updated' if uncertain else 'notes were not updated'
+        return message, edit_command(p.name, tag, notes_file=notes_file)
+    message = 'may not have been created' if uncertain else 'was not created'
+    return message, create_command(p.name, tag, notes_file=notes_file)
+
+
 def complete_publication_page(
     paths: _config.Paths,
     g: _config.GlobalConfig,
@@ -1028,16 +1177,17 @@ def complete_publication_page(
         paths: Local configuration and published history locations.
         g: Global configuration retained from the publication preview.
         p: Project configuration retained under the same project lock.
-        plan: Approved page action and exact gated creation bytes. The caller
-            has already verified and finalized the Git publication.
+        plan: Approved page action with exact bytes for creation or a notes
+            update. The caller has verified and finalized Git publication.
 
     Returns:
-        Verified page URL and whether creation, convergence, or retention
-        completed; inactive plans return without host access.
+        The outcome of creating, updating, matching, or keeping a page, with
+        its URL and draft status. An inactive plan returns without host access.
 
     Raises:
-        PubanonError: Page completion failed after code publication. Recovery
-            creates or finds the page without repeating the Git publication.
+        PubanonError: Page work failed after code publication. Create a missing
+            page or use `pubanon release edit` to update notes without
+            repeating the Git publication.
         OperationCanceled: Interrupted page work after code publication.
     """
     if plan.action == 'none':
@@ -1049,23 +1199,20 @@ def complete_publication_page(
             outcome = _keep_publication_page(paths, g, p, plan.tag)
             return replace(outcome, kind='existing') if plan.reason == 'matches' else outcome
         if plan.change is None:
-            raise ValueError('creation page plan has no retained change')
+            raise ValueError('page plan has no retained change')
         result = apply_change(paths, g, p, plan.change)
+        if plan.action == 'update':
+            return _PageOutcome('updated', result.page.url, result.page.draft)
         return _PageOutcome(
             'created' if result.written else 'existing', result.page.url, result.page.draft
         )
     except (PubanonError, OSError, ObservationTimeoutError, KeyboardInterrupt) as exc:
         interrupted = isinstance(exc, (OperationCanceled, KeyboardInterrupt))
         uncertain = isinstance(exc, (_ReleaseOutcomeUnknownError, OperationCanceled))
-        message = 'may not have been created' if uncertain else 'was not created'
+        message, recovery = _unfinished_page(p, plan, plan.tag, uncertain=uncertain)
         detail = exc.render() if isinstance(exc, PubanonError) else escape(str(exc))
         if isinstance(exc, ObservationTimeoutError):
             detail = 'release page observation timed out'
-        recovery = create_command(
-            p.name,
-            plan.tag,
-            notes_file=plan.change.notes_file if plan.change is not None else None,
-        )
         if isinstance(exc, _PageConflictError):
             # Creating again would refuse the same page; inspection or editing fixes it.
             detail = f'{exc}\n{exc.fact}' if exc.fact else str(exc)
@@ -1085,7 +1232,7 @@ def plan_publication_page(
     record: _records.CandidateRecord,
     request: PageRequest,
 ) -> PagePlan:
-    """Choose, render, and gate page work before a publication push.
+    """Plan release page work before a publication push.
 
     Args:
         paths: Local configuration and candidate store locations.
@@ -1097,7 +1244,9 @@ def plan_publication_page(
             caller.
 
     Returns:
-        Preview facts and exact gated bytes, without any host mutation.
+        Preview facts without host changes. Only planned writes have their
+        exact metadata checked against content rules. Keeping a page skips this
+        check.
 
     Raises:
         PubanonError: Page lookup, rendering, matching, or content rules
@@ -1114,15 +1263,24 @@ def plan_publication_page(
     except (PubanonError, OSError, ObservationTimeoutError) as exc:
         if isinstance(exc, OperationCanceled):
             raise
+        option = _page_option(request)
+        instead = f' in place of {option}' if option else ''
         raise PubanonError(
             'could not look up the release page',
             fact=escape(str(exc)),
             recovery=(
-                'to publish now without the page, rerun with --no-release-page\n'
-                f'add the page later: {create_command(p.name, tag)}'
+                f'to skip page changes, rerun with --no-release-page{instead}.\n'
+                'After publication, choose the command for your page.\n'
+                + _page_recovery(p.name, tag, request.notes_file)
             ),
         ) from exc
     previous = next((page for page in pages if page.tag == tag), None)
+    if previous is not None and record.replaces is not None and record.replace_scope != 'withdraw':
+        notes = _outdated_notes(paths, p, record, request, previous)
+        if notes is None:
+            return PagePlan('keep', 'exists', tag=tag, existing=previous, project=p.name)
+        _gate_metadata(paths, g, p, tag, notes)
+        return _notes_update(record, previous, notes, project=p.name)
     if previous is not None and request.notes is None:
         return PagePlan('keep', 'exists', tag=tag, existing=previous, project=p.name)
     rendered = _render_page(
@@ -1157,7 +1315,7 @@ def plan_publication_page(
         tag=tag,
         change=change,
         project=p.name,
-        waiting=_waiting_drafts(pages, tag),
+        waiting=_waiting_drafts(pages, tag, record),
     )
 
 
@@ -1167,17 +1325,18 @@ def prepare_change(
     p: _config.ProjectConfig,
     request: ReleaseRequest,
 ) -> ReleaseChange:
-    """Verify publication and gate the complete resulting release metadata.
+    """Verify publication and check release metadata for proposed writes.
 
     Args:
         paths: Local configuration and data locations.
         g: Current global identity and content rules.
-        p: Selected project's final destination and rules.
+        p: Final destination and rules for the selected project.
         request: Operation and supplied title/notes for the selected tag.
 
     Returns:
-        Exact checked metadata and preview facts. The caller must hold the
-        project lock through confirmation and `apply_change`.
+        Exact metadata and preview facts. Creation that matches an existing
+        page reuses it without checking content rules. Hold the project lock
+        through confirmation and `apply_change`.
 
     Raises:
         PubanonError: Inputs, publication evidence, host facts, or content
@@ -1185,7 +1344,7 @@ def prepare_change(
     """
     _validate_release_request(request)
     operation, tag = request.operation, request.tag
-    destination, commit = _verify_publication(paths, g, p, tag)
+    destination, commit = _verify_publication(paths, g, p, tag, writing_page=True)
     if operation == 'create':
         planned = _render_page(paths, p, tag, commit, request=request)
     else:
@@ -1238,7 +1397,10 @@ def show_page_outcome(p: _config.ProjectConfig, outcome: _PageOutcome) -> None:
     """
     if outcome.url is None:
         raise ValueError('page outcome has no URL')
-    label = 'Release page already exists' if outcome.kind == 'existing' else 'Release page'
+    label = {
+        'existing': 'Release page already exists',
+        'updated': 'Release page notes updated',
+    }.get(outcome.kind, 'Release page')
     output(field(label, page_url_text(outcome.url, draft=outcome.draft)))
     show_draft_guidance(p, draft=outcome.draft)
 
@@ -1254,8 +1416,12 @@ def show_page_plan(plan: PagePlan, *, published: bool = False) -> None:
     if plan.reason == 'untagged':
         return
     if published and plan.reason in {'disabled', 'skipped'} and plan.tag is not None:
-        output(field('Release page', 'not created'))
-        output(f'Add one later with: {create_command(plan.project, plan.tag)}')
+        output(field('Release page', 'unchanged' if plan.skipped_correction else 'not created'))
+        output(
+            _page_recovery(plan.project, plan.tag)
+            if plan.skipped_correction
+            else f'Add one later with: {create_command(plan.project, plan.tag)}'
+        )
         return
     if plan.reason == 'ambiguous':
         output(
@@ -1269,13 +1435,13 @@ def show_page_plan(plan: PagePlan, *, published: bool = False) -> None:
         output(field('Release page', 'not created; release pages are off for this project'))
     elif plan.reason == 'skipped':
         output(field('Release page', 'skipped for this publication'))
+    elif plan.action == 'update' and plan.existing is not None and plan.change is not None:
+        _show_notes_update(plan.existing, plan.change)
     elif plan.existing is not None:
         status = 'draft' if plan.existing.draft else 'published'
         output(field('Release page', f'keep existing page ({status}) {escape(plan.existing.url)}'))
     elif plan.change is not None:
-        _show_creation(plan.change, draft=plan.change.draft)
-        if plan.waiting:
-            output(_waiting_warning(plan.waiting), kind='warning')
+        _show_planned_creation(plan.change, plan.waiting, published=published)
 
 
 def show_planned_page(

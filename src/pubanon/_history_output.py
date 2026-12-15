@@ -150,7 +150,7 @@ def finding_groups(
 
     Args:
         result: Audited findings and their witness locations.
-        configs: Global and project rules used to label each finding's origin.
+        configs: Global and project rules showing where each finding came from.
         derived: Private terms derived from the active environment.
         commits: Complete audited history, ordered newest first.
         tags: Published tag names mapped to their target commits.
@@ -208,7 +208,7 @@ def rules_line(
     Args:
         findings: History findings or gate hits; only rule class and term
             matter.
-        configs: Global and project rules used to label each finding's origin.
+        configs: Global and project rules showing where each finding came from.
         derived: Private terms derived from the active environment.
 
     Returns:
@@ -323,7 +323,7 @@ def finding_summary(
 
     Args:
         result: Audited findings and their witness locations.
-        configs: Global and project rules used to label each finding's origin.
+        configs: Global and project rules showing where each finding came from.
         derived: Private terms derived from the active environment.
         commits: Complete audited history, ordered newest first.
         tags: Published tag names mapped to their target commits.

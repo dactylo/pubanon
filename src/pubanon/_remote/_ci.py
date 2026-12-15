@@ -23,6 +23,8 @@ from pubanon._terminal import display_check_result, escape
 RUN_ON_PUSH_VARIABLE = 'CI_RUN_ON_PUSH'
 _REGISTRATION_POLL_SECONDS = 5
 _REGISTRATION_SECONDS = 60
+_RUN_READ_POLL_SECONDS = 2
+_RUN_READ_SECONDS = 30
 _monotonic = time.monotonic
 _sleep = time.sleep
 
@@ -38,8 +40,9 @@ class RunEvidence(NamedTuple):
             observed before a concurrent change.
         checks: Required-job verdicts in configured order, empty when no jobs
             were evaluated except for an incomplete run's pending checks.
-        detail: Short reason for the overall verdict, empty on success.
-            Host-provided content must be escaped before display.
+        detail: Optional explanation of the run verdict. It can be empty even
+            on failure. Use `state` and `checks` to interpret the result.
+            Escape host text before display.
     """
 
     state: CheckState
@@ -95,7 +98,8 @@ class StageCiPlan(NamedTuple):
         full_tests: Whether to request the full local test selection.
         create_variable: Whether the push switch must be created.
         cancels: Incomplete recent requested runs on main.
-        replaces: Highest-numbered successful requested run for this commit.
+        replaces: Highest-numbered requested run observed for this commit if it
+            completed successfully, otherwise `None`.
     """
 
     workflow: str
@@ -152,6 +156,41 @@ def _same_attempt(first: WorkflowRun, second: WorkflowRun | None) -> bool:
         first.status,
         first.conclusion,
     ) == (second.identifier, second.attempt, second.status, second.conclusion)
+
+
+def _unverified_run(
+    detail: str, *, expected: str | None = None, actual: str | None = None
+) -> PubanonError:
+    """Report a started CI run that could not be confirmed, naming why."""
+    return PubanonError(
+        'CI started, but its run could not be verified',
+        fact=f'The snapshot is staged. {detail}',
+        expected=expected,
+        actual=actual,
+        recovery='pubanon stage status',
+    )
+
+
+def _read_dispatched_run(coordinates: tuple[str, str], run_id: int) -> WorkflowRun:
+    """Read a just-dispatched run, waiting while GitHub cannot find it yet."""
+    deadline = _monotonic() + _RUN_READ_SECONDS
+    while (remaining := deadline - _monotonic()) > 0:
+        try:
+            run = _host.read_workflow_run(coordinates, run_id, timeout=remaining)
+        except OperationCanceled:
+            raise
+        except ObservationTimeoutError as exc:
+            raise _unverified_run(f'Reading run {run_id} timed out.') from exc
+        except PubanonError as exc:
+            raise _unverified_run(f'Reading run {run_id} failed: {exc}') from exc
+        if run is not None:
+            return run
+        remaining = deadline - _monotonic()
+        if remaining > 0:
+            _sleep(min(_RUN_READ_POLL_SECONDS, remaining))
+    raise _unverified_run(
+        f'GitHub still could not find run {run_id} after {_RUN_READ_SECONDS} seconds.'
+    )
 
 
 def _wait_for_registration(coordinates: tuple[str, str], workflow: str) -> None:
@@ -243,12 +282,11 @@ def evidence_facts(evidence: RunEvidence) -> str:
     """Render escaped run identity and unsuccessful checks for refusal facts.
 
     Returns:
-        `no requested run` when no run was identified; otherwise the run
-        number, title, URL, and failing checks in configured order. A nonempty
-        detail appears only when there are no unsuccessful checks.
+        The run number, title, URL and failing checks or other detail. When no
+        run was selected, explain why or report that no run was requested.
     """
     if evidence.run is None:
-        return 'no requested run'
+        return escape(evidence.detail) or 'no requested run'
     run = evidence.run
     fact = f'#{run.number} {escape(run.title)} ({escape(run.url)})'
     checks = [
@@ -423,7 +461,11 @@ def run_evidence(
     if latest.status != 'completed':
         checks = tuple(CheckVerdict(name, 'pending', latest.status) for name in required)
         return RunEvidence('pending', latest, checks, f'run {latest.status}')
-    jobs = _host.list_run_jobs(coordinates, latest.identifier, latest.attempt, remaining=remaining)
+    jobs = (
+        _host.list_run_jobs(coordinates, latest.identifier, latest.attempt, remaining=remaining)
+        if required
+        else ()
+    )
     try:
         confirmed = _latest(
             _host.list_workflow_runs(
@@ -474,6 +516,9 @@ def start_stage_ci(
 ) -> WorkflowRun:
     """Wait for workflow registration, dispatch once, and verify the returned run.
 
+    GitHub can briefly report a run it has just started as not found, so the
+    run is read again within a short deadline.
+
     Args:
         coordinates: Verified staging repository owner and name.
         workflow: Configured workflow filename.
@@ -508,25 +553,16 @@ def start_stage_ci(
                 'rerun pubanon stage push to request another run'
             ),
         ) from exc
-    try:
-        run = _host.read_workflow_run(coordinates, run_id)
-    except OperationCanceled:
-        raise
-    except (PubanonError, ObservationTimeoutError) as exc:
-        raise PubanonError(
-            'CI started, but its run could not be verified',
-            fact='The snapshot is staged.',
-            recovery='pubanon stage status',
-        ) from exc
+    run = _read_dispatched_run(coordinates, run_id)
     if (
         run.path != f'.github/workflows/{workflow}'
         or run.event != 'workflow_dispatch'
         or run.branch != 'main'
     ):
-        raise PubanonError(
-            'CI started, but its run could not be verified',
-            fact='The snapshot is staged.',
-            recovery='pubanon stage status',
+        raise _unverified_run(
+            f'Run {run_id} is not the requested run.',
+            expected=f'.github/workflows/{workflow} run by workflow_dispatch on main',
+            actual=f'{escape(run.path)} run by {escape(run.event)} on {escape(run.branch)}',
         )
     if run.commit != commit:
         raise PubanonError(

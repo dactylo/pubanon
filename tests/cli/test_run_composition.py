@@ -13,7 +13,7 @@ from pubanon import (
 from pubanon._cli import _releases as cli_releases
 from pubanon._errors import PubanonError
 from pubanon._remote import _host, _lifecycle, _releases, _stage, _watch
-from pubanon._snapshots import _candidate, _discard, _records, _store
+from pubanon._snapshots import _candidate, _discard, _inspection, _records, _store
 from tests._cli import prepare, save_workflows, stub_remote
 from tests._git import git_bytes, git_env
 from tests._setup import configure
@@ -356,7 +356,7 @@ def test_composed_publication_requires_explicit_route_change_after_forgetting_st
     assert _cli.main(argv) == 1
 
     captured = capsys.readouterr()
-    assert 'Publication preview:' not in captured.out
+    assert 'Publish v1.0.0' not in captured.out
     assert 'staging evidence does not cover' in captured.err
     assert 'pubanon stage push' in captured.err
     retained = _records.load_candidate(paths, project.name)
@@ -417,7 +417,7 @@ def test_run_decline_after_preview_retains_candidate(
         global_config.accounts['github'],
         project.visibility,
     )
-    prompts: list[str] = []
+    reviewed: list[tuple[str, str]] = []
 
     def _unexpected_push(*_args: object) -> _host.GitResult:
         pytest.fail('publication push occurred without approval')
@@ -429,9 +429,9 @@ def test_run_decline_after_preview_retains_candidate(
         if prompt.startswith('Use this selection?'):
             assert _records.load_candidate(paths, project.name) is None
             return 'c'
-        prompts.append(prompt)
         record = _records.load_candidate(paths, project.name)
         assert record is not None
+        reviewed.append((prompt, record.commit))
         output = capsys.readouterr().out
         assert record.commit in output
         assert f'{project.owner}/{project.repo}' in output
@@ -460,11 +460,12 @@ def test_run_decline_after_preview_retains_candidate(
         project.name,
     ]
     assert _cli.main(argv) == 130
-    assert len(prompts) == 1
     retained = _records.load_candidate(paths, project.name)
     assert retained is not None
-    assert prompts == [f'Publish v1.0.0 to {project.owner}/{project.repo}? [y/n] ']
-    assert _records.load_candidate(paths, project.name) is not None
+    prompt = f'Publish v1.0.0 to {project.owner}/{project.repo}? [y/n] '
+    assert reviewed == [(prompt, retained.commit)]
+    copy = _inspection.inspection_path(paths, project.name, retained.commit)
+    assert (copy / 'README.md').read_text() == 'public\n'
     assert _candidate.published_refs(paths, project.name) == (None, {})
     assert (
         subprocess.run(
@@ -608,7 +609,7 @@ def test_run_resume_creates_a_missing_draft_page_with_guidance(
     workflow_page: tuple[_config.Paths, _config.ProjectConfig, _ReleaseHost],
     capsys: pytest.CaptureFixture[str],
 ) -> None:
-    # A rerun can create the draft after the release workflow finished (spec section 5.4).
+    # A rerun can create the draft after the release workflow finishes.
     paths, project, host = workflow_page
     assert project.release_page is not None
     save_workflows(

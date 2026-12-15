@@ -202,6 +202,11 @@ def _verify_inspection_copy(inspect: Path, snapshot: Snapshot) -> None:
 def inspection_path(paths: Paths, project: str, commit: str) -> Path:
     """Return a validated inspection location without creating directories.
 
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        commit: Full lowercase hexadecimal commit ID (40 or 64 digits).
+
     Raises:
         PubanonError: The project name or snapshot commit is invalid.
     """
@@ -212,12 +217,14 @@ def inspection_path(paths: Paths, project: str, commit: str) -> Path:
 
 
 def inspection_paths(paths: Paths, project: str) -> tuple[Path, ...]:
-    """List existing candidate copies for explicit cleanup.
+    """List recognized review copies for all snapshots of one project.
 
-    Recognized names are full lowercase object IDs and results are sorted. An
-    absent parent returns an empty tuple. Matching entries are listed even when
-    their type will later be refused by the cleaner. Unrecognized entries are
-    left alone, and symlink roots are never traversed.
+    Include recognized entries even if cleanup will refuse their type. Ignore
+    other names and never traverse a symlink root.
+
+    Returns:
+        Sorted paths named by full lowercase object IDs, or an empty tuple when
+        the inspection root is absent or has no recognized entries.
 
     Raises:
         PubanonError: The inspection root is unsafe or its directory cannot be
@@ -241,6 +248,12 @@ def clean_inspect(paths: Paths, project: str, *, commit: str | None = None) -> b
     """Remove known project inspection copies, optionally selecting one commit.
 
     The caller must hold the project lock for the complete operation.
+
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        commit: Full lowercase hexadecimal commit ID to remove, or `None` for
+            all recognized inspection copies.
 
     Returns:
         Whether an inspection copy was removed.
@@ -316,12 +329,14 @@ def _validate_materialization(commit: str, snapshot: Snapshot) -> None:
 def materialize_directory(directory: Path, snapshot: Snapshot) -> None:
     """Create an exclusive directory containing exact snapshot entries.
 
-    POSIX mode bits restrict the directory to owner-only access.
+    POSIX mode bits restrict access to the owner. Validate paths, modes,
+    collisions and symlink targets before creation. If writing fails or is
+    interrupted, attempt to remove the partial directory. Cleanup can fail.
 
-    Validate paths, modes, collisions, and symlink targets before creation.
-    The parent directory must exist. Existing files or directories are refused.
-    On failure or interruption, cleanup of a newly created partial directory is
-    attempted; cleanup failure can leave that directory in place.
+    Args:
+        directory: New directory path. The parent must exist and the
+            destination must be absent.
+        snapshot: Entries to materialize in path-byte order.
 
     Raises:
         PubanonError: Snapshot paths or entries are unsafe, the directory
@@ -355,19 +370,19 @@ def materialize_directory(directory: Path, snapshot: Snapshot) -> None:
 def materialize_snapshot(
     paths: Paths, project: str, commit: str, snapshot: Snapshot, *, refresh: bool = False
 ) -> Path:
-    """Create or reuse an exact, read-only commit-keyed copy.
+    """Create or reuse a read-only review copy for one commit.
 
-    POSIX mode bits restrict the copy to owner-only access.
+    Hold the project lock throughout. POSIX mode bits restrict access to the
+    owner. The ID and entries are validated separately, without checking their
+    association in Git.
 
-    `commit` must be a full accepted object ID. The caller supplies the
-    corresponding snapshot; this function validates but does not derive that
-    association from Git. Invalid snapshots, unsafe paths, and changed copies
-    are refused.
-
-    Ordinary reuse verifies all saved entries before enforcing read-only
-    permissions. Refresh explicitly replaces only the selected copy.
-
-    The caller must hold the project lock for the complete operation.
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        commit: Full lowercase hexadecimal commit ID (40 or 64 digits).
+        snapshot: Entries that the caller has matched to `commit`.
+        refresh: Replace the selected copy. Otherwise verify any existing copy
+            before restoring read-only permissions.
 
     Raises:
         PubanonError: The existing copy is unsafe or modified without

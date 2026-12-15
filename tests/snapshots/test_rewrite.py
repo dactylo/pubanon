@@ -21,7 +21,7 @@ from pubanon._snapshots._records import CandidateRecord
 from pubanon._snapshots._source import Entry, read_snapshot
 from tests._git import git_bytes
 from tests._setup import make_paths
-from tests.snapshots.test_candidate import configs, pinned
+from tests.snapshots.test_candidate import configs, pinned, record_withdrawn_name
 
 
 def _resolve(paths: Paths, project: ProjectConfig) -> None:
@@ -232,8 +232,9 @@ def test_every_durable_boundary_resumes_without_losing_decisions(
 
 
 @pytest.mark.slow
+@pytest.mark.parametrize('withdrawn', [False, True], ids=['allowed', 'withdrawn-replayed-tag'])
 def test_completed_rewrite_cleanup_failure_preserves_retry(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, withdrawn: bool
 ) -> None:
     paths, g, project, _, _ = prepare(tmp_path)
     with monkeypatch.context() as fault:
@@ -260,6 +261,13 @@ def test_completed_rewrite_cleanup_failure_preserves_retry(
     assert isinstance(error.value.__cause__, OSError)
     assert _records.load_candidate(paths, project.name) == completed
     assert _records.load_rewrite(paths, project.name) == progress
+    if withdrawn:
+        record_withdrawn_name(paths, project, 'v1.0.2')
+        with pytest.raises(PubanonError, match=r'v1\.0\.2 was withdrawn'):
+            _rewrite.continue_rewrite(paths, g, project, env={})
+        assert _records.load_candidate(paths, project.name) == completed
+        assert _records.load_rewrite(paths, project.name) == progress
+        return
     assert _rewrite.continue_rewrite(paths, g, project, env={}) == completed
     assert _records.load_rewrite(paths, project.name) is None
 
@@ -373,6 +381,15 @@ def test_replay_preserves_each_release_including_empty_descendant(tmp_path: Path
     )
     assert _records.load_rewrite(paths, project.name) is None
     assert _records.load_candidate(paths, project.name) == result
+
+
+def test_replay_refuses_a_withdrawn_name_before_saving_the_rewrite(tmp_path: Path) -> None:
+    paths, g, project, _, record = prepare(tmp_path)
+    record_withdrawn_name(paths, project, 'v1.0.2')
+    with pytest.raises(PubanonError, match=r'v1\.0\.2 was withdrawn'):
+        _rewrite.continue_rewrite(paths, g, project, env={})
+    assert _records.load_rewrite(paths, project.name) is None
+    assert _records.load_candidate(paths, project.name) == record
 
 
 @pytest.mark.slow

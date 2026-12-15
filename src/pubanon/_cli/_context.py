@@ -42,6 +42,11 @@ def load_context(paths: _config.Paths, name: str) -> ProjectContext:
 def project_name(paths: _config.Paths, selected: str | None) -> str:
     """Resolve an explicit or registered project name.
 
+    Args:
+        paths: Configuration paths locating the source registry.
+        selected: Explicit project name. `None` or an empty string selects the
+            project registered for the current directory.
+
     Raises:
         PubanonError: The registry cannot be read, no project is registered, or
             the selected name is invalid.

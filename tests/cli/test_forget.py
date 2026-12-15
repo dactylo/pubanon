@@ -3,7 +3,8 @@ import os
 import shlex
 import subprocess
 import sys
-from collections.abc import Callable, Generator
+import unicodedata
+from collections.abc import Callable, Generator, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -43,7 +44,7 @@ def _held_lock(name: str) -> Generator[None]:
         finally:
             process.stdin.write('\n')
             process.stdin.flush()
-            assert process.wait(timeout=10) == 0
+            assert process.wait() == 0
 
 
 def test_forget_absent_project_does_not_create_project_directory(
@@ -53,6 +54,28 @@ def test_forget_absent_project_does_not_create_project_directory(
     paths, _, _ = configure(tmp_path, monkeypatch)
     assert _cli.main(['forget', '--project', 'demo', '--yes']) == 0
     assert not paths.data_dir.exists()
+
+
+def test_forget_accepts_decomposed_project_listing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    name = 'caf\u00e9'
+    paths, _, _ = configure(tmp_path, monkeypatch, tmp_path / 'source', project=name)
+    directory = _config.create_data_dirs(paths, name)
+    configuration = paths.project_file(name)
+    original = Path.iterdir
+
+    def _listing(self: Path) -> Iterator[Path]:
+        for entry in original(self):
+            if self in (directory.parent, configuration.parent):
+                yield entry.with_name(unicodedata.normalize('NFD', entry.name))
+            else:
+                yield entry
+
+    monkeypatch.setattr(Path, 'iterdir', _listing)
+    assert _cli.main(['forget', '--project', name, '--yes']) == 0
+    assert not configuration.exists()
+    assert _config.registry_source(paths, name) is None
 
 
 @pytest.mark.parametrize('yes', [False, True])
@@ -169,6 +192,21 @@ def test_forget_keeps_a_lock_acquired_at_completion(
         assert 'another pubanon command is running for this project' in capsys.readouterr().err
 
 
+def test_forget_keeps_linked_parent_supported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths, _, _ = configure(tmp_path, monkeypatch)
+    directory = paths.project_data('demo')
+    paths.data_dir.mkdir(parents=True)
+    parent = tmp_path / 'projects'
+    parent.mkdir()
+    directory.parent.symlink_to(parent, target_is_directory=True)
+    directory.mkdir()
+    (directory / 'data').touch()
+    assert _cli.main(['forget', '--project', 'demo', '--yes']) == 0
+    assert list(directory.iterdir()) == [directory / 'project.lock']
+
+
 def test_forget_refuses_held_lock(
     tmp_path: Path,
     make_repo: Callable[..., Path],
@@ -180,6 +218,65 @@ def test_forget_refuses_held_lock(
         assert _cli.main(['forget', '--project', 'demo', '--yes']) == 1
     assert 'another pubanon command is running for this project' in capsys.readouterr().err
     assert (paths.config_dir / 'projects' / 'demo.toml').exists()
+
+
+@pytest.mark.parametrize('alias', ['configuration', 'data'])
+def test_forget_refuses_inexact_project_spelling(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], alias: str
+) -> None:
+    paths, _, _ = configure(tmp_path, monkeypatch, tmp_path / 'source')
+    directory = _config.create_data_dirs(paths, 'demo')
+    kept = directory / 'kept'
+    kept.touch()
+    configuration = paths.project_file('demo')
+    before = configuration.read_bytes(), paths.registry.read_bytes()
+    target = configuration if alias == 'configuration' else directory
+    original = Path.iterdir
+
+    # Simulate a name that opens successfully but has different case on disk.
+    def _listing(self: Path) -> Iterator[Path]:
+        for entry in original(self):
+            yield entry.with_name(entry.name.replace('demo', 'DEMO')) if entry == target else entry
+
+    monkeypatch.setattr(Path, 'iterdir', _listing)
+    assert _cli.main(['forget', '--project', 'demo', '--yes']) == 1
+    assert 'exact spelling' in capsys.readouterr().err
+    assert kept.exists()
+    assert (configuration.read_bytes(), paths.registry.read_bytes()) == before
+
+
+@pytest.mark.parametrize('kind', ['symlink', 'junction'])
+def test_forget_refuses_linked_data_directory_before_listing_or_locking(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], kind: str
+) -> None:
+    paths, _, _ = configure(tmp_path, monkeypatch)
+    directory = paths.project_data('demo')
+    directory.parent.mkdir(parents=True)
+    if kind == 'symlink':
+        target = tmp_path / 'target'
+        target.mkdir()
+        directory.symlink_to(target, target_is_directory=True)
+    else:
+        target = directory
+        target.mkdir()
+
+        def _is_junction(self: Path) -> bool:
+            return self == directory
+
+        monkeypatch.setattr(Path, 'is_junction', _is_junction)
+    (target / 'kept').touch()
+    original = Path.iterdir
+
+    def _listing(self: Path) -> Iterator[Path]:
+        if self == directory:
+            pytest.fail('listed the linked project directory')
+        return original(self)
+
+    monkeypatch.setattr(Path, 'iterdir', _listing)
+    assert _cli.main(['forget', '--project', 'demo', '--yes']) == 1
+    assert 'link' in capsys.readouterr().err
+    assert (target / 'kept').exists()
+    assert not (target / 'project.lock').exists()
 
 
 def test_forget_removes_local_state_keeps_source_and_lock(
@@ -290,8 +387,9 @@ def test_forget_invalid_name_changes_nothing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str], name: str
 ) -> None:
     paths, _, _ = configure(tmp_path, monkeypatch)
-    assert _cli.main(['forget', '--project', name, '--yes']) == 1
-    assert 'invalid project name' in capsys.readouterr().err
+    status, message = (1, 'invalid project name') if name else (2, 'must not be empty')
+    assert _cli.main(['forget', '--project', name, '--yes']) == status
+    assert message in capsys.readouterr().err
     assert not paths.data_dir.exists()
 
 

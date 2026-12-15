@@ -1,6 +1,5 @@
 import json
 import os
-import subprocess
 import sys
 from dataclasses import replace
 from pathlib import Path
@@ -199,14 +198,7 @@ def test_setup_complete_rerun_preserves_bytes_and_repairs_permissions(
 ) -> None:
     paths, _, _ = configure(tmp_path, monkeypatch)
     original = paths.global_config.read_bytes()
-    if os.name == 'nt':
-        for path in (paths.global_config, paths.config_dir):
-            subprocess.run(
-                ['icacls', str(path), '/grant', '*S-1-1-0:(R)'],
-                check=True,
-                capture_output=True,
-            )
-    else:
+    if os.name != 'nt':
         paths.global_config.chmod(0o644)
         paths.config_dir.chmod(0o755)
     fake_gh.write_text(
@@ -569,19 +561,6 @@ def test_setup_interrupt_after_save_retains_configuration_and_facts(
     assert 'ready' not in captured.out
 
 
-def test_setup_missing_configuration_requires_interactive_terminal(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    paths, _, _ = configure(tmp_path, monkeypatch)
-    paths.global_config.unlink()
-    monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
-    assert _cli.main(['setup']) == 1
-    assert not paths.global_config.exists()
-    assert 'terminal' in capsys.readouterr().err
-
-
 def test_setup_post_save_readiness_failure_retains_valid_config(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -631,6 +610,7 @@ def test_setup_preserves_nonblank_term_whitespace(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     answers: Script,
+    capsys: pytest.CaptureFixture[str],
 ) -> None:
     paths, _, _ = configure(tmp_path, monkeypatch)
     paths.global_config.unlink()
@@ -651,6 +631,7 @@ def test_setup_preserves_nonblank_term_whitespace(
 
     assert _cli.main(['setup']) == 0
     assert _config.load_global(paths).sensitive_terms == (' spaced-canary ',)
+    assert '" spaced-canary " (surrounding whitespace)' in capsys.readouterr().out
 
 
 def test_setup_refuses_configured_account_mismatch(
@@ -755,6 +736,133 @@ def test_setup_retries_invalid_new_fields_and_terms(
     output = capsys.readouterr()
     assert 'anon_name must be a nonempty value' in output.out
     assert 'private-canary' in output.out + output.err
+
+
+def test_setup_save_decline_leaves_original_bytes(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_gh: Path,
+    answers: Script,
+) -> None:
+    paths, _, _ = configure(tmp_path, monkeypatch)
+    original = paths.global_config.read_bytes()
+    fake_gh.write_text(
+        json.dumps([{'args': ['api', 'user', '--jq', '.login'], 'stdout': 'other-account\n'}])
+    )
+    answers(
+        [
+            ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 'e'),
+            'a',
+            ('Use this GitHub account? [Y/n] ', ''),
+            ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 'c'),
+        ]
+    )
+    assert _cli.main(['setup', '--edit']) == 130
+    assert paths.global_config.read_bytes() == original
+
+
+def test_setup_saved_account_mismatch_preserves_exact_review_details(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths, config, _ = configure(tmp_path, monkeypatch)
+
+    def _account() -> str:
+        return 'private-account-canary\x1b\\path'
+
+    monkeypatch.setattr(_host, 'authenticated_account', _account)
+    with pytest.raises(PubanonError) as raised:
+        cli_setup._setup_verify_saved(paths, config)
+    assert raised.value.expected == config.accounts['github']
+    assert raised.value.actual == r'private-account-canary\x1b\\path'
+    assert 'configuration was saved' in raised.value.render()
+    assert 'private-account-canary' in raised.value.render()
+
+
+def test_setup_shows_terms_before_saving(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    fake_gh: Path,
+    answers: Script,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths, _, _ = configure(tmp_path, monkeypatch)
+    paths.global_config.unlink()
+    fake_gh.write_text(
+        json.dumps([{'args': ['api', 'user', '--jq', '.login'], 'stdout': 'public-account\n'}])
+    )
+    answers(
+        [
+            ('Publication name: ', 'Public Publisher'),
+            ('Publication email: ', 'public@example.invalid'),
+            ('Sensitive term: ', 'first-canary'),
+            ('Sensitive term: ', 'second-canary'),
+            ('Sensitive term: ', ''),
+            ('Default publication route (staged/direct) [staged]: ', ''),
+            ('Use this GitHub account? [Y/n] ', ''),
+            ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 'e'),
+            't',
+            ('Terms: [a]dd / [r]eplace / re[m]ove / [d]one: ', 'd'),
+            ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 's'),
+        ]
+    )
+    scripted_input = input
+
+    def _answer(prompt: str) -> str:
+        if prompt.startswith('Save this configuration?'):
+            review = capsys.readouterr().out
+            assert 'Sensitive terms:' in review
+            assert '  1. first-canary' in review.splitlines()
+            assert '  2. second-canary' in review.splitlines()
+        return scripted_input(prompt)
+
+    monkeypatch.setattr('builtins.input', _answer)
+    assert _cli.main(['setup']) == 0
+    assert _config.load_global(paths).sensitive_terms == ('first-canary', 'second-canary')
+
+
+@pytest.mark.parametrize('choice', ['d', 'f'])
+@pytest.mark.parametrize('failure', [KeyboardInterrupt, EOFError])
+def test_setup_stops_during_nested_exclusion_input(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    choice: str,
+    failure: type[BaseException],
+) -> None:
+    paths, _, _ = configure(tmp_path, monkeypatch)
+    original = paths.global_config.read_bytes()
+    replies = iter(['e', choice, 'a'])
+
+    def _answer(prompt: str) -> str:
+        if prompt in ('Directory: ', 'File: '):
+            raise failure
+        return next(replies)
+
+    monkeypatch.setattr('builtins.input', _answer)
+    assert _cli.main(['setup', '--edit']) == (130 if failure is KeyboardInterrupt else 1)
+    assert paths.global_config.read_bytes() == original
+    error = capsys.readouterr().err
+    assert ('Canceled.' if failure is KeyboardInterrupt else 'interactive terminal') in error
+
+
+@pytest.mark.parametrize('missing', [False, True])
+def test_setup_missing_configuration_requires_interactive_terminal(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    *,
+    missing: bool,
+) -> None:
+    paths, _, _ = configure(tmp_path, monkeypatch)
+    paths.global_config.unlink()
+    if missing:
+        monkeypatch.setattr(sys, 'stdin', None)
+    else:
+        monkeypatch.setattr(sys.stdin, 'isatty', lambda: False)
+    assert _cli.main(['setup']) == 1
+    assert not paths.global_config.exists()
+    assert 'terminal' in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(
@@ -991,79 +1099,6 @@ def test_setup_refuses_invalid_existing_configuration_without_overwriting_it(
     assert diagnostic in output.err
 
 
-def test_setup_save_decline_leaves_original_bytes(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fake_gh: Path,
-    answers: Script,
-) -> None:
-    paths, _, _ = configure(tmp_path, monkeypatch)
-    original = paths.global_config.read_bytes()
-    fake_gh.write_text(
-        json.dumps([{'args': ['api', 'user', '--jq', '.login'], 'stdout': 'other-account\n'}])
-    )
-    answers(
-        [
-            ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 'e'),
-            'a',
-            ('Use this GitHub account? [Y/n] ', ''),
-            ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 'c'),
-        ]
-    )
-    assert _cli.main(['setup', '--edit']) == 130
-    assert paths.global_config.read_bytes() == original
-
-
-def test_setup_saved_account_mismatch_preserves_exact_review_details(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    paths, config, _ = configure(tmp_path, monkeypatch)
-
-    def _account() -> str:
-        return 'private-account-canary\x1b\\path'
-
-    monkeypatch.setattr(_host, 'authenticated_account', _account)
-    with pytest.raises(PubanonError) as raised:
-        cli_setup._setup_verify_saved(paths, config)
-    assert raised.value.expected == config.accounts['github']
-    assert raised.value.actual == r'private-account-canary\x1b\\path'
-    assert 'configuration was saved' in raised.value.render()
-    assert 'private-account-canary' in raised.value.render()
-
-
-def test_setup_shows_terms_before_saving(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    fake_gh: Path,
-    answers: Script,
-    capsys: pytest.CaptureFixture[str],
-) -> None:
-    paths, _, _ = configure(tmp_path, monkeypatch)
-    paths.global_config.unlink()
-    fake_gh.write_text(
-        json.dumps([{'args': ['api', 'user', '--jq', '.login'], 'stdout': 'public-account\n'}])
-    )
-    answers(
-        [
-            ('Publication name: ', 'Public Publisher'),
-            ('Publication email: ', 'public@example.invalid'),
-            ('Sensitive term: ', 'first-canary'),
-            ('Sensitive term: ', ''),
-            ('Default publication route (staged/direct) [staged]: ', ''),
-            ('Use this GitHub account? [Y/n] ', ''),
-            ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 'e'),
-            't',
-            ('Terms: [a]dd / [r]eplace / re[m]ove / [d]one: ', 'd'),
-            ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 's'),
-        ]
-    )
-    assert _cli.main(['setup']) == 0
-    out = capsys.readouterr().out
-    assert 'Sensitive terms:' in out
-    assert _config.load_global(paths).sensitive_terms == ('first-canary',)
-
-
 @pytest.mark.parametrize('action', ['add', 'replace'])
 def test_setup_term_edit_retries_blank_before_valid_value(
     action: str,
@@ -1091,7 +1126,9 @@ def test_setup_term_edit_retries_blank_before_valid_value(
             't',
             *selection,
             ('Sensitive term: ', ''),
-            ('Sensitive term: ', 'replacement-canary'),
+            ('Sensitive term: ', ' spaced-canary '),
+            ('Keep it exactly? [k]eep / [r]e-enter: ', 'k' if action == 'add' else 'r'),
+            *([] if action == 'add' else [('Sensitive term: ', 'replacement-canary')]),
             ('Terms: [a]dd / [r]eplace / re[m]ove / [d]one: ', 'd'),
             ('Save this configuration? [s]ave / [e]dit / [c]ancel: ', 's'),
         ]
@@ -1099,7 +1136,7 @@ def test_setup_term_edit_retries_blank_before_valid_value(
 
     assert _cli.main(['setup', '--edit']) == 0
     expected = (
-        ('Private Person', 'replacement-canary') if action == 'add' else ('replacement-canary',)
+        ('Private Person', ' spaced-canary ') if action == 'add' else ('replacement-canary',)
     )
     assert _config.load_global(paths).sensitive_terms == expected
 
@@ -1225,6 +1262,22 @@ def test_setup_without_github_cli_names_install_step(
     error = capsys.readouterr().err
     assert 'cannot run GitHub CLI' in error
     assert 'install GitHub CLI' in error
+
+
+def test_setup_without_stdin_preserves_authentication_result(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture[str]
+) -> None:
+    configure(tmp_path, monkeypatch)
+    monkeypatch.setattr(sys, 'stdin', None)
+
+    def _fail() -> str:
+        raise PubanonError('authentication unavailable')
+
+    monkeypatch.setattr(_host, 'authenticated_account', _fail)
+    assert _cli.main(['setup']) == 1
+    assert 'authentication unavailable' in capsys.readouterr().err
+    monkeypatch.setattr(_host, 'authenticated_account', lambda: 'anonymous-account')
+    assert _cli.main(['setup']) == 0
 
 
 def test_setup_writes_nothing_until_save(

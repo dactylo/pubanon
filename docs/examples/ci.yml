@@ -1,11 +1,11 @@
-# Starter CI workflow for pubanon's staged route.
+# Starter CI workflow for staged publication.
 #
 # Copy this file to .github/workflows/ci.yml, replace the marked test step with
-# your project's test commands, and commit it. `pubanon init` then connects it,
-# and `pubanon stage push` requests its runs. See "Request CI from stage push"
-# in pubanon's guide.
+# your project's test commands, and commit it. Connect the workflow during
+# project setup so `stage push` can request runs. See the guide section
+# "Request CI from stage push".
 #
-# Lines marked "pubanon:" are part of the contract pubanon relies on.
+# Keep the settings marked "Required" when adapting this workflow.
 name: CI
 run-name: >-
   ${{ github.event_name == 'push' && vars.CI_RUN_ON_PUSH == 'false' && 'CI / push skipped' ||
@@ -15,12 +15,12 @@ run-name: >-
 
 on:
   pull_request:
-  # pubanon: run on every branch push; the final repository's CI uses it.
+  # Required for CI in the final repository. Run on every branch push.
   # Publications push a branch and tags together, so test the branch once.
   push:
     branches:
       - "**"
-  # pubanon: stage push requests runs through these two boolean inputs.
+  # Required for `stage push` to request runs with these two boolean inputs.
   workflow_dispatch:
     inputs:
       hosted:
@@ -32,8 +32,8 @@ on:
         type: boolean
         default: false
 
-# pubanon: a newer requested run on a branch replaces the older one. Each push
-# run keeps its own group.
+# Required to let a newer requested run on a branch replace the older one.
+# Each push run keeps its own group.
 concurrency:
   group: >-
     ${{ github.event_name == 'workflow_dispatch'
@@ -50,7 +50,7 @@ defaults:
 
 jobs:
   test:
-    # pubanon: stage push turns push runs off in the staging repository.
+    # Required so `stage push` can disable push runs in the staging repository.
     if: github.event_name != 'push' || vars.CI_RUN_ON_PUSH != 'false'
     strategy:
       fail-fast: false
@@ -79,8 +79,8 @@ jobs:
           echo "::error::Replace this step with your project's test commands."
           exit 1
 
-  # Require this job in pubanon to make publication wait for a passing hosted
-  # run. It runs only for hosted runs and fails unless every test job passed.
+  # Require this job to make publication wait for a passing hosted run.
+  # It runs only for hosted runs and fails unless every test job passed.
   hosted-validation:
     if: >-
       ${{ always() &&

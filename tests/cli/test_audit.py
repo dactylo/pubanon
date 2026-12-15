@@ -80,6 +80,29 @@ def _stub_actions(
     return deleted
 
 
+def test_audit_checks_surviving_tags_without_main(
+    tmp_path: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths, project, record = prepare(tmp_path, make_repo(), monkeypatch)
+    store = _store.candidate_store_path(paths, project.name)
+    subprocess.run(
+        ['git', '-C', store, 'update-ref', 'refs/tags/internal-version', record.commit],
+        check=True,
+        env=git_env(),
+    )
+    _config.save_project(paths, replace(project, extra_terms=('internal-version',)))
+    capsys.readouterr()
+    assert _cli.main(['audit', '--project', project.name]) == 0
+    output = capsys.readouterr().out
+    assert 'internal-version' in output
+    assert 'outside main history' in output
+    assert 'historical exposure' in output
+    assert 'No recorded snapshot history' not in output
+
+
 def test_audit_discloses_blob_scan_skipped_for_merge_history(
     tmp_path: Path,
     make_repo: Callable[..., Path],
@@ -168,26 +191,7 @@ def test_audit_refuses_missing_store_without_creating_it(
 ) -> None:
     argv = ['audit', '--project', 'demo', '--remote']
     source = make_repo(files={'README.md': 'public\n'})
-    paths, global_config, project = configure(tmp_path, monkeypatch, source)
-    remote = tmp_path / 'host.git'
-    subprocess.run(['git', 'init', '--bare', '-q', remote], check=True, env=git_env())
-    destination = _host.Destination(
-        adapter='github',
-        owner=project.owner,
-        repo=project.repo,
-        url=remote.as_uri(),
-        account=global_config.accounts['github'],
-        visibility=project.visibility,
-    )
-
-    def _verified_destination(
-        _paths: _config.Paths,
-        _global: _config.GlobalConfig,
-        _project: _config.ProjectConfig,
-    ) -> _host.Destination:
-        return destination
-
-    monkeypatch.setattr(_host, 'verify_destination', _verified_destination)
+    paths, _, project = configure(tmp_path, monkeypatch, source)
     store = _store.candidate_store_path(paths, project.name)
     assert not store.exists()
 

@@ -29,6 +29,7 @@ _RECORD_MUTATIONS: tuple[Callable[[str], str], ...] = (
 )
 _SOURCE = 'c' * 40
 _TREE = 'b' * 64
+_WITHDRAWN = '1' * 40
 
 
 class _FailingScandir:
@@ -137,6 +138,7 @@ def _replacement(root: Path) -> _records.CandidateRecord:
     entry = _replay(root)
     return replace(
         _candidate(root),
+        tag_intent=None,
         replaces=_SOURCE,
         replace_scope='one',
         prestate_main=entry.old,
@@ -150,6 +152,18 @@ def _replacement(root: Path) -> _records.CandidateRecord:
 def _rewrite(root: Path) -> _records.RewriteRecord:
     entry = _replay(root)
     return _records.RewriteRecord(_OID, _SOURCE, entry.old, (entry.old,), 'replaying', (), None)
+
+
+def _withdrawal(root: Path) -> _records.CandidateRecord:
+    return replace(
+        _candidate(root),
+        replaces=_SOURCE,
+        replace_scope='withdraw',
+        prestate_main=_WITHDRAWN,
+        prestate_tags={'kept': _SOURCE, 'withdrawn': _WITHDRAWN},
+        tip=_OID,
+        poststate_tags={'kept': _SOURCE, 'v1.2.3': _OID},
+    )
 
 
 def test_absent_history_does_not_create_directory(tmp_path: Path) -> None:
@@ -312,8 +326,9 @@ def test_completed_provenance_refuses_invalid_resolution(
         _records.save_candidate(make_paths(tmp_path), 'example', record)
 
 
-@pytest.mark.parametrize('source_known', [False, True])
-@pytest.mark.parametrize('bookmarked', [False, True])
+@pytest.mark.parametrize(
+    ('source_known', 'bookmarked'), [(False, False), (True, False), (True, True)]
+)
 def test_derived_publication_round_trip_and_first_confirmation(
     tmp_path: Path, source_known: bool, bookmarked: bool
 ) -> None:
@@ -322,7 +337,7 @@ def test_derived_publication_round_trip_and_first_confirmation(
         _publication(tmp_path),
         commit=entry.new,
         pinned=None,
-        source_bookmark=entry.source_bookmark if source_known and bookmarked else None,
+        source_bookmark=entry.source_bookmark if bookmarked else None,
         derivation=_records.Derivation(
             entry.old, _SOURCE if source_known else None, _OID, entry.resolutions
         ),
@@ -450,7 +465,11 @@ def test_load_candidate_refuses_malformed_unknown_or_ambiguous_state(
     with pytest.raises(PubanonError, match='invalid snapshot record') as exc_info:
         _records.load_candidate(paths, 'example')
 
-    assert 'pubanon discard --force' in (exc_info.value.recovery or '')
+    recovery = exc_info.value.recovery or ''
+    assert 'pubanon discard --force' in recovery
+    assert 'pubanon prepare' in recovery.split('pubanon discard --force')[1]
+    assert 'push' in exc_info.value.render()
+    assert 'evidence' in exc_info.value.render()
 
 
 @pytest.mark.parametrize('source_known', [False, True])
@@ -628,6 +647,18 @@ def test_publication_load_rejects_malformed_derivation(
         _records.load_publication(paths, 'example', _OID)
 
 
+def test_publication_record_refuses_withdraw_scope(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    record = replace(_publication(tmp_path), replaces=_SOURCE, replace_scope='one')
+    _records.save_publication(paths, 'example', record)
+    path = _records.publication_path(paths, 'example', _OID)
+    path.write_text(
+        path.read_text().replace('replace_scope = "one"', 'replace_scope = "withdraw"')
+    )
+    with pytest.raises(PubanonError, match='invalid published snapshot record'):
+        _records.load_publication(paths, 'example', _OID)
+
+
 def test_publication_rejects_filename_mismatch_and_naive_time(tmp_path: Path) -> None:
     paths = make_paths(tmp_path)
     record = _publication(tmp_path)
@@ -637,12 +668,19 @@ def test_publication_rejects_filename_mismatch_and_naive_time(tmp_path: Path) ->
             'example',
             replace(record, confirmed_at=datetime(2026, 9, 16, tzinfo=UTC).replace(tzinfo=None)),
         )
-    _records.save_publication(paths, 'example', record)
+    derived = replace(
+        _publication(tmp_path, bookmark=False),
+        pinned=None,
+        derivation=_records.Derivation('1' * 40, None, '2' * 40),
+    )
+    _records.save_publication(paths, 'example', derived)
     wrong = 'f' * 40
     _records.publication_path(paths, 'example', _OID).rename(
         _records.publication_path(paths, 'example', wrong)
     )
-    with pytest.raises(PubanonError):
+    with pytest.raises(
+        PubanonError, match='published snapshot record filename does not match commit'
+    ):
         _records.load_publication(paths, 'example', wrong)
 
 
@@ -797,6 +835,9 @@ def test_replacement_all_can_explicitly_remove_every_tag(tmp_path: Path) -> None
         {'replaces': None},
         {'replace_scope': None},
         {'replace_scope': 'first'},
+        {'tag_intent': 'v1.0.0'},
+        {'tag_intent': 'v1.2.3'},
+        {'tag_intent': 'v1.1.0', 'tip': None, 'poststate_tags': None, 'replayed': ()},
         {'replaces': 'bad'},
         {'replaces': _OID},
         {'prestate_main': None},
@@ -1092,3 +1133,82 @@ def test_shared_diagnostic_paths_require_consistent_recorded_decisions(tmp_path:
         _records.save_candidate(
             make_paths(tmp_path), 'example', replace(record, replayed=(conflicting,))
         )
+
+
+def test_snapshot_read_failure_preserves_push_recovery(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    paths = make_paths(tmp_path)
+    _records.save_candidate(paths, 'example', _candidate(tmp_path))
+    record = _records.candidate_path(paths, 'example')
+    original = Path.read_text
+
+    def _deny(self: Path, *, encoding: str) -> str:
+        if self == record:
+            raise PermissionError
+        return original(self, encoding=encoding)
+
+    monkeypatch.setattr(Path, 'read_text', _deny)
+    with pytest.raises(PubanonError) as error:
+        _records.load_candidate(paths, 'example')
+    message = error.value.render()
+    assert 'restore access' in message
+    assert 'push' in message
+    assert 'publish --resolve' in message
+    assert 'discard' not in message
+
+
+def test_withdrawal_candidate_requires_complete_poststate(tmp_path: Path) -> None:
+    paths = make_paths(tmp_path)
+    partial = replace(_withdrawal(tmp_path), replace_scope='one', tip=None, poststate_tags=None)
+    _records.save_candidate(paths, 'example', partial)
+    path = _records.candidate_path(paths, 'example')
+    path.write_text(
+        path.read_text().replace('replace_scope = "one"', 'replace_scope = "withdraw"')
+    )
+    with pytest.raises(PubanonError, match='invalid snapshot record'):
+        _records.load_candidate(paths, 'example')
+
+
+@pytest.mark.parametrize('tagged', [True, False])
+def test_withdrawal_candidate_round_trips(tmp_path: Path, tagged: bool) -> None:
+    paths = make_paths(tmp_path)
+    record = _withdrawal(tmp_path)
+    if not tagged:
+        record = replace(record, tag_intent=None, poststate_tags={'kept': _SOURCE})
+    _records.save_candidate(paths, 'example', record)
+    assert _records.load_candidate(paths, 'example') == record
+    assert _records.candidate_poststate(record) == (_OID, record.poststate_tags)
+    with pytest.raises(ValueError, match='withdrawal'):
+        _records.replacement_poststate_tags(record, ())
+
+
+@pytest.mark.parametrize(
+    ('before', 'after'),
+    [
+        (f'replaces = "{_SOURCE}"', f'replaces = "{_WITHDRAWN}"'),
+        (
+            'replayed = []',
+            f'replayed = [{{old = "{_WITHDRAWN}", new = "{_TREE}", resolutions = []}}]',
+        ),
+        ('replayed = []', ''),
+        (f'tip = "{_OID}"', f'tip = "{_SOURCE}"'),
+        ('[prestate_tags]', f'[prestate_tags]\n"v1.2.3" = "{_SOURCE}"'),
+        ('[poststate_tags]\n"kept"', '[poststate_tags]\n"unexpected"'),
+        (f'[poststate_tags]\n"kept" = "{_SOURCE}"', f'[poststate_tags]\n"kept" = "{_OID}"'),
+        (f'"v1.2.3" = "{_OID}"', ''),
+        (f'"v1.2.3" = "{_OID}"', f'"v1.2.3" = "{_SOURCE}"'),
+        (f'prestate_main = "{_WITHDRAWN}"', ''),
+    ],
+)
+def test_withdrawal_candidate_rejects_inconsistent_shape(
+    tmp_path: Path, before: str, after: str
+) -> None:
+    paths = make_paths(tmp_path)
+    _records.save_candidate(paths, 'example', _withdrawal(tmp_path))
+    path = _records.candidate_path(paths, 'example')
+    text = path.read_text()
+    assert before in text
+    path.write_text(text.replace(before, after, 1))
+    with pytest.raises(PubanonError, match='invalid snapshot record'):
+        _records.load_candidate(paths, 'example')

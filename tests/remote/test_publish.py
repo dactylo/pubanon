@@ -19,7 +19,7 @@ from pubanon import (
     _terminal,
 )
 from pubanon._config import GlobalConfig, Paths, ProjectConfig, Settings
-from pubanon._errors import OperationCanceled, PubanonError
+from pubanon._errors import OperationCanceled, PubanonError, PublicationCanceled
 from pubanon._gate import RuleClass
 from pubanon._remote import _host, _publish, _releases, _stage
 from pubanon._remote._publish import (
@@ -40,6 +40,7 @@ from pubanon._snapshots import (
     _source,
     _store,
     _verification,
+    _withdrawals,
 )
 from pubanon._snapshots._source import PinnedSource, Snapshot, pin, read_snapshot
 from pubanon._terminal import color_context, escape, verbose_context
@@ -48,7 +49,11 @@ from tests._git import git_env, remove_tree
 from tests._permissions import assert_private_mode
 from tests._setup import make_global_config, make_paths, make_project_config
 from tests.remote.test_releases import Host as _ReleaseHost
+from tests.snapshots.test_candidate import record_withdrawn_name
 from tests.snapshots.test_rewrite import install_faults
+
+_REFUSED_PUSH_NEXT = 'Next: fix the cause shown above, then run pubanon publish'
+_UNCHANGED_REFS = 'main and the tags this push would change are at the values pubanon saved.'
 
 
 def _assert_page_completion_report(
@@ -274,12 +279,15 @@ def _configure_ci_evidence(
                 ],
                 'stdout': json.dumps({'total_count': len(runs), 'workflow_runs': runs}),
             },
+        ]
+    )
+    if jobs:
+        responses.append(
             {
                 'args': ['api', f'{prefix}/actions/runs/9/attempts/1/jobs?per_page=100&page=1'],
                 'stdout': json.dumps({'total_count': len(jobs), 'jobs': jobs}),
-            },
-        ]
-    )
+            }
+        )
     fake_gh.write_text(json.dumps(responses))
 
 
@@ -737,6 +745,7 @@ def configure_staged_candidate(
     git_command(
         stage_host,
         'fetch',
+        '--no-tags',
         str(_store.store_path(ctx.paths, ctx.project.name)),
         f'{commit}:refs/heads/main',
     )
@@ -946,15 +955,13 @@ def test_acknowledged_digest_skips_matching_findings_and_changes_for_new_exposur
 
     monkeypatch.setattr('builtins.input', _accept)
     acknowledged = _acknowledge_exposure(
-        ctx.paths,
-        (ctx.global_config, ctx.project),
+        replace(ctx, yes=False),
         _audit.HistoryAudit(
             findings,
             (),
             tuple(_audit.HistoryEvidence(item, None, item.unit, item.unit) for item in findings),
         ),
         ((), {}),
-        unattended=False,
     )
 
     assert not prompts
@@ -965,8 +972,7 @@ def test_acknowledged_digest_skips_matching_findings_and_changes_for_new_exposur
     monkeypatch.setattr('builtins.input', _unexpected_prompt)
     assert (
         _acknowledge_exposure(
-            ctx.paths,
-            (ctx.global_config, acknowledged),
+            replace(ctx, project=acknowledged, yes=False),
             _audit.HistoryAudit(
                 findings,
                 (),
@@ -975,7 +981,6 @@ def test_acknowledged_digest_skips_matching_findings_and_changes_for_new_exposur
                 ),
             ),
             ((), {}),
-            unattended=False,
         )
         == acknowledged
     )
@@ -994,8 +999,7 @@ def test_acknowledged_digest_skips_matching_findings_and_changes_for_new_exposur
     monkeypatch.setattr('builtins.input', _decline)
     with pytest.raises(OperationCanceled, match=r'Canceled\. Nothing was published.'):
         _acknowledge_exposure(
-            ctx.paths,
-            (ctx.global_config, acknowledged),
+            replace(ctx, project=acknowledged, yes=False),
             _audit.HistoryAudit(
                 changed,
                 (),
@@ -1004,7 +1008,6 @@ def test_acknowledged_digest_skips_matching_findings_and_changes_for_new_exposur
                 ),
             ),
             ((), {}),
-            unattended=False,
         )
 
     assert not prompts
@@ -1056,7 +1059,9 @@ def test_changed_source_uses_one_publication_confirmation(
     _assert_provisional_bookmark(ctx)
 
 
+@pytest.mark.parametrize('failure', ['hook', 'disconnect'])
 def test_clean_push_rejection_restores_retained_state(
+    failure: str,
     tmp_path: Path,
     fake_gh: Path,
     make_repo: Callable[..., Path],
@@ -1067,14 +1072,26 @@ def test_clean_push_rejection_restores_retained_state(
     configure_host(host, fake_gh, monkeypatch)
     ctx = context(tmp_path, source)
 
-    def _reject(_dest: _host.Destination, _cwd: Path, _args: list[str]) -> GitResult:
-        raise PubanonError('credential-bearing command failed')
+    if failure == 'disconnect':
+        diagnostic = 'the remote end hung up unexpectedly'
 
-    monkeypatch.setattr(_host, 'push', _reject)
+        def _disconnect(*_args: object) -> Never:
+            raise PubanonError('Git push failed', fact=diagnostic)
 
-    with pytest.raises(PubanonError, match='credential-bearing command failed'):
+        monkeypatch.setattr(_host, 'push', _disconnect)
+    else:
+        diagnostic = 'updates closed for review'
+        hook = host / 'hooks' / 'update'
+        hook.parent.mkdir(exist_ok=True)
+        hook.write_bytes(b'#!/bin/sh\necho "updates closed for review" >&2\nexit 1\n')
+        hook.chmod(0o755)
+
+    with pytest.raises(PubanonError, match='Git push failed') as error:
         _publish.publish(ctx)
 
+    rendered = error.value.render()
+    assert diagnostic in rendered
+    assert rendered.endswith(f'\n  {_UNCHANGED_REFS}\n\n{_REFUSED_PUSH_NEXT}')
     retained = _records.load_candidate(ctx.paths, ctx.project.name)
     assert retained is not None
     assert retained.state == _candidate.STATE_RETAINED
@@ -1134,21 +1151,17 @@ def test_exposure_review_summarizes_findings_before_acknowledgment(
     with color_context(color):
         if accept:
             result = _acknowledge_exposure(
-                ctx.paths,
-                (ctx.global_config, ctx.project),
+                replace(ctx, yes=False),
                 audit,
                 (('a' * 40,), {'v1.0.0': 'a' * 40}),
-                unattended=False,
             )
             assert result.acknowledged_exposure == _audit.exposure_digest(audit.findings)
         else:
             with pytest.raises(OperationCanceled, match=r'Canceled\. Nothing was published.'):
                 _acknowledge_exposure(
-                    ctx.paths,
-                    (ctx.global_config, ctx.project),
+                    replace(ctx, yes=False),
                     audit,
                     (('a' * 40,), {'v1.0.0': 'a' * 40}),
-                    unattended=False,
                 )
     assert not prompts
     saved = _config.load_project(ctx.paths, ctx.project.name)
@@ -1351,12 +1364,13 @@ def test_page_replacement_question_creates_page(
         ),
     )
     plan = _page_plan(ctx)
-    verified = _publish._Verified(host.destination, _host.RemoteRefs(None, {}))
     assert (
-        _publish._replacement_review(ctx, verified, plan)
+        _publish._replacement_review(ctx, host.destination, plan)
         == 'Publish this replacement and create its release page?'
     )
-    assert 'Release page' in capsys.readouterr().out
+    output = capsys.readouterr().out
+    assert 'Release page' in output
+    assert 'Other GitHub Releases and uploaded packages are unchanged' in output
 
 
 def test_private_exposure_review_explains_reveal_and_correction(
@@ -1381,11 +1395,9 @@ def test_private_exposure_review_explains_reveal_and_correction(
     monkeypatch.setattr('builtins.input', _accept)
     with color_context('never'):
         result = _acknowledge_exposure(
-            ctx.paths,
-            (ctx.global_config, project),
+            replace(ctx, project=project, yes=False),
             audit,
             (('a' * 40,), {'v0.1.0': 'a' * 40}),
-            unattended=False,
         )
 
     assert prompts == ['Continue with this history? [y/n] ']
@@ -1421,11 +1433,9 @@ def test_private_history_without_new_acknowledgment_prints_reminder(
 
     with color_context('never'):
         result = _acknowledge_exposure(
-            ctx.paths,
-            (ctx.global_config, project),
+            replace(ctx, project=project, yes=unattended),
             audit,
             (('a' * 40,), {}),
-            unattended=unattended,
         )
 
     assert result == project
@@ -1760,7 +1770,7 @@ def test_public_history_without_new_acknowledgment_prints_nothing(
     project = replace(ctx.project, acknowledged_exposure=_audit.exposure_digest(audit.findings))
 
     result = _acknowledge_exposure(
-        ctx.paths, (ctx.global_config, project), audit, (('a' * 40,), {}), unattended=True
+        replace(ctx, project=project, yes=True), audit, (('a' * 40,), {})
     )
 
     assert result == project
@@ -1797,12 +1807,65 @@ def test_publication_finalization_checks_old_values_atomically(
     assert _records.load_candidate(ctx.paths, ctx.project.name) == ctx.record
 
 
+def test_publication_next_action_keeps_the_new_version_for_watches(tmp_path: Path) -> None:
+    ctx = _literal_context(tmp_path, version='1.2.3')
+    project = replace(
+        ctx.project, required_checks=(), package=_config.PackageObservation('pypi', 'demo', ())
+    )
+    assert (
+        _publish.publication_next_action(project, ctx.record)
+        == 'pubanon package watch --version 1.2.3'
+    )
+    integrated = replace(project, ci_workflow='ci.yml')
+    assert (
+        _publish.publication_next_action(integrated, ctx.record)
+        == 'pubanon repo watch --version 1.2.3'
+    )
+
+
 def test_publication_next_action_watches_integrated_project(tmp_path: Path) -> None:
     _global_config, project = configs(tmp_path)
     assert (
         _publish.publication_next_action(replace(project, ci_workflow='ci.yml'))
         == 'pubanon repo watch'
     )
+
+
+def test_publication_preview_counts_edits_and_deletions_but_skips_unchanged_files(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    source = make_repo(files={'README.md': 'first\n', 'keep': 'same', 'old': 'a', 'older': 'b'})
+    configure_host(new_host(tmp_path), fake_gh, monkeypatch)
+    _publish.publish(context(tmp_path, source))
+    assert 'first release, 4 files' in capsys.readouterr().out
+
+    git_command(source, 'rm', 'old', 'older')
+    second_source_commit(source)
+    _publish.publish(context(tmp_path, source))
+    assert 'since last release, 3 files' in capsys.readouterr().out
+
+
+def test_publication_summary_names_all_correction_tags(
+    tmp_path: Path, capsys: pytest.CaptureFixture[str]
+) -> None:
+    ctx = _literal_context(tmp_path)
+    original = 'a' * 40
+    aliases = ('v1.0.0', 'v1.0.1')
+    record = replace(
+        ctx.record,
+        replaces=original,
+        replace_scope='one',
+        prestate_main=original,
+        prestate_tags=dict.fromkeys(aliases, original),
+        tip=ctx.record.commit,
+        poststate_tags=dict.fromkeys(aliases, ctx.record.commit),
+    )
+    _publish._report_publication(replace(ctx, record=record))
+    assert 'Published v1.0.0, v1.0.1 to' in capsys.readouterr().out
 
 
 @pytest.mark.parametrize('skip', [False, True])
@@ -2380,6 +2443,30 @@ def test_publish_acknowledgment_displays_identity_and_hygiene_in_one_path(
     assert path in complete.read_text()
 
 
+def test_publish_allows_an_ordinary_release_that_leaves_a_withdrawn_tag_unchanged(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = make_repo(files={'README.md': 'first\n'})
+    host = new_host(tmp_path)
+    configure_host(host, fake_gh, monkeypatch)
+    first = context(tmp_path, source, version='3.4.0')
+    _publish.publish(first)
+    second_source_commit(source)
+    ctx = context(tmp_path, source, version='3.5.0')
+    record_withdrawn_name(ctx.paths, ctx.project, 'v3.4.0')
+    _records.save_candidate(ctx.paths, ctx.project.name, ctx.record)
+
+    _publish.publish(ctx)
+
+    assert remote_ref(host, 'refs/heads/main') == ctx.record.commit
+    assert remote_ref(host, 'refs/tags/v3.4.0') == first.record.commit
+    assert remote_ref(host, 'refs/tags/v3.5.0') == ctx.record.commit
+    assert _records.load_candidate(ctx.paths, ctx.project.name) is None
+
+
 @pytest.mark.slow
 def test_publish_declined_exposure_acknowledgment_retains_candidate(
     tmp_path: Path,
@@ -2782,6 +2869,121 @@ def test_publish_rechecks_ci_after_confirmation(
     assert not any('PATCH' in call for call in gh_calls(fake_gh.parent))
 
 
+def test_publish_rechecks_visibility_before_updating_description(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = new_host(tmp_path)
+    configure_host(host, fake_gh, monkeypatch)
+    _write_host_responses(fake_gh, 'private')
+    source = make_repo(files={'README.md': 'public\n'})
+    paths = make_paths(tmp_path)
+    g, project = configs(source)
+    assert project.settings is not None
+    settings = replace(project.settings, description='Project description')
+    project = replace(project, visibility='private', settings=settings)
+    pinned = pin(source, 'HEAD')
+    inputs = _candidate.CandidateInputs(read_snapshot(source, pinned.commit), pinned, None, None)
+    record = _candidate.build_candidate(paths, g, project, inputs)
+    ctx = _publish.PublishContext(paths, g, project, record, yes=False)
+
+    def _approve(_prompt: str) -> str:
+        _write_host_responses(fake_gh, 'public')
+        return 'y'
+
+    monkeypatch.setattr('builtins.input', _approve)
+    with pytest.raises(PubanonError, match='repository visibility'):
+        _publish.publish(ctx)
+    assert not any('PATCH' in call for call in gh_calls(tmp_path))
+    assert remote_ref(host, 'refs/heads/main') is None
+    assert _records.load_candidate(ctx.paths, ctx.project.name) is not None
+
+
+def test_publish_refuses_a_replacement_moving_a_withdrawn_alias(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = make_repo(files={'README.md': 'first\n'})
+    host = new_host(tmp_path)
+    configure_host(host, fake_gh, monkeypatch)
+    ctx = context(tmp_path, source, version='3.2.0')
+    _publish.publish(ctx)
+    alias_ref = 'refs/tags/alias'
+    store = _store.candidate_store_path(ctx.paths, ctx.project.name)
+    git_command(store, 'update-ref', alias_ref, ctx.record.commit)
+    git_command(host, 'update-ref', alias_ref, ctx.record.commit)
+    initial_refs = git_command(host, 'for-each-ref')
+    initial_calls = gh_calls(tmp_path)
+    second_source_commit(source)
+    pinned = pin(source, 'HEAD')
+    record = _candidate.build_candidate(
+        ctx.paths,
+        ctx.global_config,
+        ctx.project,
+        _candidate.CandidateInputs(
+            read_snapshot(source, pinned.commit),
+            pinned,
+            None,
+            None,
+            replaces=ctx.record.commit,
+            replace_scope='one',
+        ),
+    )
+    assert record.tag_intent is None
+    assert record.poststate_tags == {'alias': record.commit, 'v3.2.0': record.commit}
+    record_withdrawn_name(ctx.paths, ctx.project, 'alias')
+    _records.save_candidate(ctx.paths, ctx.project.name, record)
+
+    with pytest.raises(PubanonError) as error:
+        _publish.publish(replace(ctx, record=record))
+
+    assert str(error.value) == (
+        'alias was withdrawn from public-owner/public-repo; '
+        'a withdrawn version cannot be published again'
+    )
+    assert gh_calls(tmp_path) == initial_calls
+    assert git_command(host, 'for-each-ref') == initial_refs
+    assert _records.load_candidate(ctx.paths, ctx.project.name) == record
+
+
+def test_publish_refuses_a_saved_ordinary_snapshot_for_a_withdrawn_version(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = new_host(tmp_path)
+    configure_host(host, fake_gh, monkeypatch)
+    ctx = context(tmp_path, make_repo(), version='3.4.0')
+    record_withdrawn_name(ctx.paths, ctx.project, 'v3.4.0')
+    _records.save_candidate(ctx.paths, ctx.project.name, ctx.record)
+
+    with pytest.raises(PubanonError) as error:
+        _publish.publish(ctx)
+
+    assert str(error.value) == (
+        'v3.4.0 was withdrawn from public-owner/public-repo; '
+        'a withdrawn version cannot be published again'
+    )
+    assert gh_calls(tmp_path) == []
+    assert git_command(host, 'for-each-ref') == b''
+    assert _records.load_candidate(ctx.paths, ctx.project.name) == ctx.record
+
+
+def test_publish_refuses_dangling_rewrite_record_before_verification(tmp_path: Path) -> None:
+    ctx = _literal_context(tmp_path)
+    path = _records.rewrite_path(ctx.paths, ctx.project.name)
+    path.parent.mkdir(parents=True)
+    path.symlink_to(tmp_path / 'missing')
+    with pytest.raises(PubanonError, match='rewrite'):
+        _verify_for_publish(ctx)
+    assert path.is_symlink()
+
+
 def test_publish_refuses_existing_intended_tag(
     tmp_path: Path,
     fake_gh: Path,
@@ -3122,6 +3324,26 @@ def test_publish_requires_confirmation_but_retains_declined_candidate(
     assert not any('PATCH' in call for call in gh_calls(tmp_path))
 
 
+def test_publish_stops_when_the_withdrawal_record_became_unreadable(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    host = new_host(tmp_path)
+    configure_host(host, fake_gh, monkeypatch)
+    ctx = context(tmp_path, make_repo())
+    path = _withdrawals.withdrawals_path(ctx.paths, ctx.project.name)
+    path.write_text('withdrawals = [')
+
+    with pytest.raises(PubanonError, match=r'^withdrawal record is unreadable$'):
+        _publish.publish(ctx)
+
+    assert gh_calls(tmp_path) == []
+    assert git_command(host, 'for-each-ref') == b''
+    assert _records.load_candidate(ctx.paths, ctx.project.name) == ctx.record
+
+
 def test_publish_verification_reads_snapshot_once(
     tmp_path: Path,
     fake_gh: Path,
@@ -3323,6 +3545,33 @@ def test_recreated_destination_refuses_correction_until_history_is_restored(
     assert remote_ref(host, 'refs/tags/v1.0.0') == ctx.record.commit
 
 
+def test_refused_push_with_a_missing_kept_tag_reports_it_as_drift(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = make_repo(files={'README.md': 'first\n'})
+    host = new_host(tmp_path)
+    configure_host(host, fake_gh, monkeypatch)
+    _publish.publish(context(tmp_path, source, version='1.0.0'))
+    second_source_commit(source)
+    ctx = context(tmp_path, source, version='2.0.0')
+
+    def _reject(*_args: object) -> Never:
+        git_command(host, 'update-ref', '-d', 'refs/tags/v1.0.0')
+        raise PubanonError('push refused')
+
+    monkeypatch.setattr(_host, 'push', _reject)
+    with pytest.raises(PubanonError) as error:
+        _publish.publish(ctx)
+
+    assert error.value.render() == (
+        f'error: push refused\n  {_UNCHANGED_REFS}\n'
+        '  unrelated remote drift: missing tags: v1.0.0\n\nNext: pubanon repo verify'
+    )
+
+
 def test_rejected_push_with_unrelated_tag_keeps_candidate_reusable(
     tmp_path: Path,
     fake_gh: Path,
@@ -3420,9 +3669,7 @@ def test_replace_all_confirmation_handles_no_removed_tags(
     with redirect_stdout(StringIO()):
         question = _publish._replacement_review(
             replace(ctx, record=record),
-            _publish._Verified(
-                destination, _host.RemoteRefs(record.prestate_main, record.prestate_tags)
-            ),
+            destination,
             _page_plan(ctx),
         )
     assert question == 'Publish this replacement?'
@@ -3448,14 +3695,19 @@ def test_replace_all_preview_shows_removed_tags_and_scope(
     capsys.readouterr()
     _publish._review_publication(
         _publish_mode(ctx, 'interactive'),
-        _publish._Verified(
-            destination, _host.RemoteRefs(ctx.record.prestate_main, ctx.record.prestate_tags)
-        ),
+        destination,
         _page_plan(ctx),
     )
     preview = re.sub(r': +', ': ', capsys.readouterr().out)
     assert 'Scope: all published history (3 snapshots) -> one snapshot' in preview
     assert 'Removed tags: v1.0.0, v1.0.1\n' in preview
+    _publish._report_publication(ctx)
+    summary = re.sub(r': +', ': ', capsys.readouterr().out)
+    assert 'Removed tags: v1.0.0, v1.0.1\n' in summary
+    assert 'Moved tags: v1.0.2\n' in summary
+    created = replace(ctx.record, prestate_tags={})
+    _publish._report_publication(replace(ctx, record=created))
+    assert 'Created tags: v1.0.2\n' in re.sub(r': +', ': ', capsys.readouterr().out)
     assert f'Commit: {originals[-1].commit[:12]} -> {ctx.record.commit[:12]}' in preview
     assert questions == ['Publish this replacement?']
 
@@ -4068,9 +4320,7 @@ def test_replacement_preview_names_ref_changes_warning_and_single_confirmation(
     with redirect_stdout(rendered):
         _publish._review_publication(
             _publish_mode(ctx, 'interactive'),
-            _publish._Verified(
-                destination, _host.RemoteRefs(ctx.record.prestate_main, ctx.record.prestate_tags)
-            ),
+            destination,
             _page_plan(ctx),
         )
     preview = re.sub(r': +', ': ', rendered.getvalue())
@@ -4093,9 +4343,7 @@ def test_replacement_preview_names_ref_changes_warning_and_single_confirmation(
     with redirect_stdout(detailed), verbose_context(enabled=True):
         _publish._review_publication(
             ctx,
-            _publish._Verified(
-                destination, _host.RemoteRefs(ctx.record.prestate_main, ctx.record.prestate_tags)
-            ),
+            destination,
             _page_plan(ctx),
         )
     assert f'Commit: {originals[1].commit} -> {ctx.record.commit}' in re.sub(
@@ -4117,9 +4365,7 @@ def test_replacement_preview_names_ref_changes_warning_and_single_confirmation(
     with redirect_stdout(compact):
         _publish._replacement_review(
             replace(ctx, record=latest),
-            _publish._Verified(
-                destination, _host.RemoteRefs(latest.prestate_main, latest.prestate_tags)
-            ),
+            destination,
             _page_plan(ctx),
         )
     compact_output = re.sub(r': +', ': ', compact.getvalue())
@@ -4501,11 +4747,14 @@ def test_rewrite_atomic_transport_refuses_races_and_mixed_readback(
         real_push(dest, store, args)
 
     monkeypatch.setattr(_host, 'push', _push)
-    with pytest.raises(PubanonError):
+    with pytest.raises(PubanonError) as error:
         _publish.publish(ctx)
     retained = _records.load_candidate(ctx.paths, ctx.project.name)
     assert retained is not None
     if race == 'deletion-refused':
+        rendered = error.value.render()
+        assert 'hook declined' in rendered
+        assert rendered.endswith(f'\n  {_UNCHANGED_REFS}\n\n{_REFUSED_PUSH_NEXT}')
         assert retained.state == _records.STATE_RETAINED
         assert remote_ref(host, 'refs/tags/v1.0.0') == originals[0].commit
     else:
@@ -4827,6 +5076,29 @@ def test_sync_ancestry_failure_retains_classification_and_diagnostics(
     assert error.value.actual == remote_commit
     assert error.value.recovery == 'pubanon repo verify'
     assert _records.load_candidate(ctx.paths, ctx.project.name) == ctx.record
+
+
+@pytest.mark.slow
+def test_sync_rechecks_repository_name_after_confirmation(
+    tmp_path: Path,
+    fake_gh: Path,
+    make_repo: Callable[..., Path],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    _, host, first, second = _published_history(tmp_path, fake_gh, make_repo, monkeypatch)
+    git_command(host, 'update-ref', 'refs/heads/main', first.record.commit)
+
+    def _renamed(*_args: object, **_kwargs: object) -> tuple[str, str, str]:
+        return second.project.owner, 'renamed', second.project.visibility
+
+    def _approve(_prompt: str) -> str:
+        monkeypatch.setattr(_host, 'repository_facts', _renamed)
+        return 'y'
+
+    monkeypatch.setattr('builtins.input', _approve)
+    with pytest.raises(PubanonError, match='repository name'):
+        _publish.sync(_sync_context(second, mode='interactive'))
+    assert remote_ref(host, 'refs/heads/main') == first.record.commit
 
 
 @pytest.mark.slow
@@ -5401,12 +5673,17 @@ def test_sync_sent_exposure_requires_interactive_acknowledgment(
     _config.save_project(second.paths, project)
     ctx = replace(second, project=project)
     prompts: list[str] = []
+    preview = StringIO()
+    monkeypatch.setattr('sys.stdout', preview)
     expected = [
         'Continue with this history? [y/n] ',
         'Restore these branches and tags to public-owner/public-repo? [y/n] ',
     ]
 
     def _accept(prompt: str) -> str:
+        if not prompts:
+            assert 'previously private' in preview.getvalue()
+            assert 'already public' not in preview.getvalue()
         assert expected, f'unexpected prompt: {prompt}'
         assert expected.pop(0) == prompt
         prompts.append(prompt)
@@ -5616,9 +5893,7 @@ def test_verify_explicit_revision_skips_ref_drift_acknowledgment(
 
     monkeypatch.setattr('builtins.input', _unexpected_prompt)
 
-    verified = _verify_for_publish(ctx)
-
-    assert verified.remote == _host.RemoteRefs(None, {})
+    _verify_for_publish(ctx)
 
 
 def test_verify_refuses_changed_publication_fingerprint(
@@ -5767,6 +6042,8 @@ def test_page_planning_precedes_push_and_decline_has_no_later_lookup(
     ctx = replace(ctx, yes=False, release_page=_releases.PageRequest(notes=notes))
 
     def _decline(question: str) -> bool:
+        if failure:
+            pytest.fail('blocked release notes reached the approval prompt')
         assert (
             question == 'Publish v1.2.3 to public-owner/public-repo and create its release page?'
         )
@@ -5778,8 +6055,10 @@ def test_page_planning_precedes_push_and_decline_has_no_later_lookup(
 
     monkeypatch.setattr(_publish, 'confirm', _decline)
     monkeypatch.setattr(_publish, '_push_candidate', _push)
-    with pytest.raises(PubanonError) as caught:
+    with pytest.raises(PubanonError if failure else PublicationCanceled) as caught:
         _publish.publish(ctx)
+    if failure:
+        assert str(caught.value) == 'release content is blocked'
     assert 'Nothing was published' in caught.value.render()
     assert host.scans == 1
     assert host.writes == []
@@ -5840,10 +6119,10 @@ def test_page_completion_follows_finalized_publication(
     push_candidate = _publish._push_candidate
     pushed = False
 
-    def _push(context: _publish.PublishContext, verified: _publish._Verified) -> None:
+    def _push(context: _publish.PublishContext, destination: _host.Destination) -> None:
         nonlocal pushed
         assert host.writes == []
-        push_candidate(context, verified)
+        push_candidate(context, destination)
         assert _records.load_candidate(ctx.paths, ctx.project.name) is None
         assert _candidate.published_refs(ctx.paths, ctx.project.name) == (
             ctx.record.commit,

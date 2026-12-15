@@ -1,11 +1,11 @@
 import re
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from pathlib import Path
 
 import pytest
 
-from pubanon import _filesystem
+from pubanon import _config, _filesystem
 from pubanon._run import run_git
 from pubanon._snapshots import (
     _candidate,
@@ -18,6 +18,7 @@ from pubanon._snapshots._source import (
     Entry,
 )
 from pubanon._terminal import escape, verbose_context
+from tests._cli import PublishedLine
 from tests._permissions import assert_private_mode
 from tests._setup import make_paths
 from tests.snapshots.test_candidate import (
@@ -29,7 +30,9 @@ from tests.snapshots.test_candidate import (
 from tests.snapshots.test_verification import complete_replacement
 
 
-def test_inspect_report_bounds_file_list_and_saves_complete_private_report(tmp_path: Path) -> None:
+def test_inspect_report_bounds_file_list_and_saves_complete_private_report(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     paths = make_paths(tmp_path)
     global_config, project = configs(tmp_path)
     snapshot = tuple(Entry(f'file-{i:03}.txt', 0o100644, 'blob', b'line\n') for i in range(30))
@@ -37,6 +40,7 @@ def test_inspect_report_bounds_file_list_and_saves_complete_private_report(tmp_p
         paths, global_config, project, _candidate.CandidateInputs(snapshot, pinned(), None, None)
     )
 
+    monkeypatch.setenv('LC_ALL', 'C')
     report = _reports.inspect_report(
         paths, _verification.prove_objects(paths, project.name, record), global_config, project
     )
@@ -51,6 +55,33 @@ def test_inspect_report_bounds_file_list_and_saves_complete_private_report(tmp_p
     assert 'file-029.txt' in complete.read_text()
     assert 'Snapshot untagged (prepared)' in report
     assert 'Checks:' in report
+
+
+def test_inspect_report_describes_kept_and_withdrawn_publications(
+    published_line: Callable[..., PublishedLine],
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    line = published_line('3.2.0', '3.3.0', '3.4.0')
+    kept, first, last = line.commits
+    assert line.prepare('--withdraw-after', 'v3.2.0') == 0
+    record = line.candidate()
+    monkeypatch.setenv('LC_ALL', 'C')
+    report = _reports.inspect_report(
+        line.paths,
+        _verification.prove_objects(line.paths, line.project.name, record),
+        _config.load_global(line.paths),
+        line.project,
+    )
+    text = re.sub(r': +', ': ', report)
+    assert f'Kept: v3.2.0 ({kept[:7]})' in text
+    assert re.search(rf'Withdrawn: {first[:7]} v3\.3\.0\n +{last[:7]} v3\.4\.0', text)
+    assert f'New: untagged, only parent {kept[:7]}' in text
+    assert 'release pages are checked and deleted at publish' in report
+    assert 'later.txt' in report
+    assert '1 insertion(+)' in report
+    file_list = line.paths.project_data(line.project.name) / f'candidate-files-{record.commit}.txt'
+    assert 'later.txt' in file_list.read_text()
+    assert 'Replaced snapshots' not in report + file_list.read_text()
 
 
 def test_inspect_report_marks_changed_configuration_without_claiming_current_gates(
@@ -85,6 +116,7 @@ def test_inspect_report_marks_changed_configuration_without_claiming_current_gat
 
 def test_inspect_report_renders_first_release_facts_and_credential_exceptions(
     tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     paths = make_paths(tmp_path)
     global_config, project_config = configs(tmp_path)
@@ -98,6 +130,7 @@ def test_inspect_report_renders_first_release_facts_and_credential_exceptions(
         ),
     )
 
+    monkeypatch.setenv('LC_ALL', 'C')
     report = _reports.inspect_report(
         paths,
         _verification.prove_objects(paths, project_config.name, record),
@@ -244,14 +277,19 @@ def test_multi_snapshot_replacement_keeps_correction_and_final_facts_together(
     assert record.tip is not None
     assert record.tip != record.commit
 
-    for report in (
-        _reports.inspect_report(
-            paths, _verification.prove_objects(paths, project.name, record), global_config, project
-        ),
-        _reports.publication_report(
-            paths, _verification.prove_objects(paths, project.name, record), project
-        ),
-    ):
+    proof = _verification.prove_objects(paths, project.name, record)
+    publication, _ = _reports.publication_report(paths, proof, project)
+    inspection = _reports.inspect_report(paths, proof, global_config, project)
+    assert 'changed replay' in inspection
+    assert 'pubanon audit' in inspection
+    assert 'no sensitive terms found when prepared' not in inspection
+    with verbose_context(enabled=True):
+        for verbose in (
+            _reports.publication_report(paths, proof, project)[0],
+            _reports.inspect_report(paths, proof, global_config, project),
+        ):
+            assert re.search(rf'Correction tree:\s+{record.tree}', verbose)
+    for report in (inspection, publication):
         assert report.startswith('Prepared snapshots (prepared)\n')
         assert re.search(r'Correction version:\s+v0.0.0', report)
         assert re.search(r'Correction message:\s+release 0', report)
@@ -265,7 +303,7 @@ def test_multi_snapshot_replacement_keeps_correction_and_final_facts_together(
 
 def test_publication_report_leaves_live_facts_to_caller(tmp_path: Path) -> None:
     paths, project, record = build(tmp_path)
-    report = _reports.publication_report(
+    report, _ = _reports.publication_report(
         paths, _verification.prove_objects(paths, project.name, record), project
     )
     assert 'Next:' not in report

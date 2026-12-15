@@ -5,7 +5,7 @@ from contextlib import redirect_stdout
 from dataclasses import replace
 from io import StringIO
 from pathlib import Path
-from typing import Never, cast
+from typing import Never
 
 import pytest
 
@@ -18,13 +18,13 @@ from pubanon._config import (
     stage_repository,
 )
 from pubanon._errors import ObservationTimeoutError, OperationCanceled, PubanonError
-from pubanon._remote import _host, _stage, _watch
+from pubanon._remote import _host, _package, _stage, _watch
 from pubanon._remote._host import CheckVerdict, Destination, RemoteRefs
 from pubanon._remote._package import PackageRelease
 from pubanon._remote._stage import _save_stage
 from pubanon._snapshots import _candidate, _store
 from pubanon._terminal import verbose_context
-from tests._cli import gh_calls, prepare
+from tests._cli import capture_host_budgets, gh_calls, prepare
 from tests._setup import make_global_config, make_paths, make_project_config
 from tests.remote.test_stage import (
     ci_jobs,
@@ -46,11 +46,6 @@ class _Clock:
     def sleep(self, seconds: float) -> None:
         self.sleeps.append(seconds)
         self.now += seconds
-
-
-class _FailIfTouched:
-    def __getattribute__(self, name: str) -> object:
-        pytest.fail(f'configuration was touched: {name}')
 
 
 def _integrated_watch_target(
@@ -80,6 +75,7 @@ def test_integrated_stage_watch_refuses_cancelled_latest_run_with_recovery(
     monkeypatch: pytest.MonkeyPatch,
     conclusion: str,
 ) -> None:
+    capture_host_budgets(monkeypatch)
     paths, g, p = _integrated_watch_target(tmp_path, monkeypatch)
     clock = _patch_clock(monkeypatch)
     coordinates = (p.owner, stage_repository(p))
@@ -111,6 +107,7 @@ def test_integrated_repo_watch_reads_push_runs(
     capsys: pytest.CaptureFixture[str],
     checks: tuple[str, ...],
 ) -> None:
+    capture_host_budgets(monkeypatch)
     paths, g, p = _configs(tmp_path, required_checks=checks)
     p = replace(p, ci_workflow='ci.yml')
     commit = 'a' * 40
@@ -124,7 +121,7 @@ def test_integrated_repo_watch_reads_push_runs(
         ci_listing(coordinates, commit, [], event='push'),
         ci_listing(coordinates, commit, [pending], event='push'),
         ci_listing(coordinates, commit, [run], event='push'),
-        ci_jobs(coordinates, 9, *((name, 'success') for name in checks)),
+        *([ci_jobs(coordinates, 9, *((name, 'success') for name in checks))] if checks else []),
         ci_listing(coordinates, commit, [run], event='push'),
     )
     _watch.watch_ci(paths, g, p, staged=False, version=None, timeout=60)
@@ -143,6 +140,7 @@ def test_integrated_watch_stops_on_deadline_or_ambiguous_evidence(
     monkeypatch: pytest.MonkeyPatch,
     state: str,
 ) -> None:
+    capture_host_budgets(monkeypatch)
     paths, g, p = _integrated_watch_target(tmp_path, monkeypatch)
     clock = _patch_clock(monkeypatch)
     commit = 'a' * 40
@@ -198,7 +196,9 @@ def _absent_release(
     _version: str,
     *,
     timeout: float | None = None,
+    command: str,
 ) -> PackageRelease | None:
+    del command
     del timeout
     return None
 
@@ -502,6 +502,7 @@ def test_integrated_stage_watch_follows_newer_run(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    capture_host_budgets(monkeypatch)
     paths, g, p = _integrated_watch_target(tmp_path, monkeypatch)
     clock = _patch_clock(monkeypatch)
     coordinates = (p.owner, stage_repository(p))
@@ -546,6 +547,7 @@ def test_integrated_stage_watch_waits_through_missing_and_pending(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    capture_host_budgets(monkeypatch)
     paths, g, p = _integrated_watch_target(tmp_path, monkeypatch)
     clock = _patch_clock(monkeypatch)
     coordinates = (p.owner, stage_repository(p))
@@ -585,12 +587,13 @@ def test_integrated_watch_allows_empty_required_checks(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    capture_host_budgets(monkeypatch)
     paths, g, p = _integrated_watch_target(tmp_path, monkeypatch, checks=())
     _patch_clock(monkeypatch)
     coordinates = (p.owner, stage_repository(p))
     commit = 'a' * 40
     listing = ci_listing(coordinates, commit, [ci_run(commit)])
-    fake_gh.write_text(json.dumps([listing, ci_jobs(coordinates, 9), listing]))
+    fake_gh.write_text(json.dumps([listing, listing]))
     _watch.watch_ci(paths, g, p, staged=True, version=None, timeout=60)
     assert 'Checks: latest run of ci.yml' in re.sub(r': +', ': ', capsys.readouterr().out)
 
@@ -678,16 +681,24 @@ def test_integrated_watch_stops_reading_when_budget_is_spent(
         )
     )
 
-    def _advancing_clock() -> float:
-        clock.now += 1
-        return clock.now
+    budgets = capture_host_budgets(monkeypatch)
+    request = _host._gh_once
 
-    monkeypatch.setattr(_watch, '_monotonic', _advancing_clock)
+    def _read_page(
+        args: list[str], *, timeout: float | None, input_bytes: bytes | None
+    ) -> tuple[int, bytes, bytes]:
+        result = request(args, timeout=timeout, input_bytes=input_bytes)
+        assert timeout is not None
+        clock.now += timeout
+        return result
+
+    monkeypatch.setattr(_host, '_gh_once', _read_page)
     with pytest.raises(PubanonError, match='observation timed out') as raised:
         _watch.watch_ci(paths, g, p, staged=True, version=None, timeout=4)
     assert raised.value.fact == 'CI run: pending'
     assert raised.value.recovery == 'rerun `pubanon stage watch`'
     calls = gh_calls(tmp_path)
+    assert budgets == [4]
     assert len(calls) == 1
     assert '/runs?' in calls[0][-1]
     assert 'page=1' in calls[0][-1]
@@ -744,7 +755,9 @@ def test_package_watch_passes_decreasing_positive_remaining_time(
         version: str,
         *,
         timeout: float | None = None,
+        command: str,
     ) -> PackageRelease:
+        del command
         events.append(('package release', timeout))
         clock.now += 1
         return PackageRelease(version, (f'demo-{version}.tar.gz',))
@@ -829,23 +842,28 @@ def test_published_ci_watch_passes_decreasing_positive_remaining_time(
     assert clock.sleeps == []
 
 
+@pytest.mark.parametrize('remote_main', [None, 'b' * 40])
 def test_published_ci_watch_refuses_moved_main_before_checks(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    remote_main: str | None,
 ) -> None:
     local_main = 'a' * 40
     paths, global_config, project = _configs(tmp_path)
     _published_refs(monkeypatch, local_main, {})
     monkeypatch.setattr(_host, 'verify_destination', _verify_selected)
-    _stub_remote_refs(monkeypatch, RemoteRefs('b' * 40, {}, ()))
+    _stub_remote_refs(monkeypatch, RemoteRefs(remote_main, {}, ()))
 
     def _unexpected(*_args: object) -> CheckVerdict:
         pytest.fail('check read occurred after published main drift')
 
     monkeypatch.setattr(_host, 'check_result', _unexpected)
 
-    with pytest.raises(PubanonError, match='host refs do not match'):
+    with pytest.raises(PubanonError, match='host refs do not match') as caught:
         _watch.watch_ci(paths, global_config, project, staged=False, version=None, timeout=30)
+    recovery = caught.value.recovery or ''
+    assert 'pubanon repo restore --to remote' in recovery
+    assert ('pubanon repo restore --to local' in recovery) is (remote_main is not None)
 
 
 def test_published_ci_watch_refuses_unexpected_branch_before_checks(
@@ -926,6 +944,7 @@ def test_staged_watch_checks_older_snapshot_when_prepared_candidate_differs(
     make_repo: Callable[..., Path],
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    capture_host_budgets(monkeypatch)
     _host_path, paths, global_config, project, candidate = prepare_stage(
         tmp_path, fake_gh, make_repo, monkeypatch, checks=('CI',)
     )
@@ -934,7 +953,8 @@ def test_staged_watch_checks_older_snapshot_when_prepared_candidate_differs(
     def _candidate_read(_paths: Paths, _project: str) -> _candidate.CandidateRecord:
         return newer
 
-    monkeypatch.setattr(_stage, 'load_candidate', _candidate_read)
+    monkeypatch.setattr(_watch, 'load_candidate', _candidate_read)
+    _patch_clock(monkeypatch)
     status_responses(fake_gh, project, candidate.commit, {'CI': 'success'})
     capture = StringIO()
     with redirect_stdout(capture):
@@ -942,6 +962,7 @@ def test_staged_watch_checks_older_snapshot_when_prepared_candidate_differs(
     rendered = capture.getvalue()
     assert candidate.commit[:12] in rendered
     assert newer.commit not in rendered
+    assert 'pubanon stage push' in rendered
     assert 'Required checks passed.' in rendered
     assert all(newer.commit not in ' '.join(call) for call in gh_calls(tmp_path))
 
@@ -981,6 +1002,34 @@ def test_staged_watch_does_not_publish_newer_candidate_after_old_checks_succeed(
     output = re.sub(r': +', ': ', capsys.readouterr().out)
     assert old_commit[:12] in output
     assert output.rstrip().endswith('Next: pubanon stage push')
+
+
+@pytest.mark.parametrize('visibility', ['public', 'private'])
+def test_staged_watch_pass_says_public_ci_runs_on_other_machines(
+    visibility: str,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    paths, global_config, project = _configs(tmp_path)
+    project = replace(project, visibility=visibility)
+    record = _stage._StageRecord('a' * 40, 'publication-owner', 'staging-repo')
+
+    def _verify(*_args: object, **_kwargs: object) -> tuple[Destination, _stage._StageRecord]:
+        return _destination(repo=record.repo), record
+
+    def _passed(*_args: object, **_kwargs: object) -> list[CheckVerdict]:
+        return [CheckVerdict('CI', 'success', 'success')]
+
+    monkeypatch.setattr(_watch, 'verify_staged_target', _verify)
+    monkeypatch.setattr(_watch, '_wait_for_checks', _passed)
+
+    _watch.watch_ci(paths, global_config, project, staged=True, version=None, timeout=30)
+
+    out = ' '.join(capsys.readouterr().out.split())
+    assert 'Required checks passed.' in out
+    assert ('runs on different machines from staging' in out) is (visibility == 'public')
+    assert ('"Why did public CI fail after staging passed?"' in out) is (visibility == 'public')
 
 
 def test_staged_watch_polls_missing_check_until_success(
@@ -1303,6 +1352,7 @@ def test_watch_ci_failed_check_refuses_without_sleep_or_another_poll(
     fake_gh: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    capture_host_budgets(monkeypatch)
     commit = 'a' * 40
     paths, global_config, project = _configs(tmp_path)
     _published_refs(monkeypatch, commit, {})
@@ -1324,6 +1374,7 @@ def test_watch_ci_pending_past_deadline_fails_closed_without_an_extra_poll(
     fake_gh: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    capture_host_budgets(monkeypatch)
     commit = 'a' * 40
     paths, global_config, project = _configs(tmp_path)
     _published_refs(monkeypatch, commit, {})
@@ -1348,6 +1399,7 @@ def test_watch_ci_polls_missing_then_pending_check_until_success(
     fake_gh: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    capture_host_budgets(monkeypatch)
     commit = 'a' * 40
     paths, global_config, project = _configs(tmp_path)
     _published_refs(monkeypatch, commit, {})
@@ -1378,6 +1430,7 @@ def test_watch_ci_preserves_selected_version_in_package_next_step(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    capture_host_budgets(monkeypatch)
     selected_commit = 'a' * 40
     package = PackageObservation('pypi', 'demo', ('Release',))
     paths, global_config, project = _configs(tmp_path, package=package)
@@ -1439,30 +1492,23 @@ def test_watch_ci_prints_each_final_result_once_when_other_checks_advance(
     assert rendered.count('Tests: pending') == 1
 
 
-def test_watch_ci_refuses_conflicting_selectors_before_observation(
-    monkeypatch: pytest.MonkeyPatch,
+def test_watch_ci_rejects_final_check_returned_after_deadline(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    def _unexpected(*_args: object, **_kwargs: object) -> None:
-        pytest.fail('observation seam was touched')
+    paths, g, project = _configs(tmp_path)
+    _published_refs(monkeypatch, 'a' * 40, {'v1.2.3': 'a' * 40})
+    monkeypatch.setattr(_host, 'verify_destination', _verify_selected)
+    clock = _patch_clock(monkeypatch)
 
-    monkeypatch.setattr(_watch, '_monotonic', _unexpected)
-    monkeypatch.setattr(_watch, 'verify_staged_target', _unexpected)
-    monkeypatch.setattr(_watch, '_select_ci_commit', _unexpected)
-    monkeypatch.setattr(_watch, '_verified_published_destination', _unexpected)
-    monkeypatch.setattr(_watch, '_wait_for_checks', _unexpected)
-    untouched = _FailIfTouched()
+    def _late(*_args: object, timeout: float) -> CheckVerdict:
+        clock.now += timeout + 1
+        return CheckVerdict('CI', 'success', 'success')
 
-    with pytest.raises(PubanonError) as raised:
-        _watch.watch_ci(
-            cast('Paths', untouched),
-            cast('GlobalConfig', untouched),
-            cast('ProjectConfig', untouched),
-            staged=True,
-            version='1.2.3',
-            timeout=30,
-        )
-
-    assert str(raised.value) == 'the staging repository holds prepared snapshots, not releases'
+    monkeypatch.setattr(_host, 'check_result', _late)
+    with pytest.raises(PubanonError, match='observation timed out') as error:
+        _watch.watch_ci(paths, g, project, staged=False, version='1.2.3', timeout=60)
+    assert error.value.fact == 'CI: pending'
+    assert 'pubanon repo watch --version 1.2.3' in (error.value.recovery or '')
 
 
 def test_watch_ci_reports_target_state_changes_and_elapsed_before_waiting(
@@ -1528,6 +1574,7 @@ def test_watch_ci_success_reports_answers_and_keeps_oid_in_details(
     monkeypatch: pytest.MonkeyPatch,
     capsys: pytest.CaptureFixture[str],
 ) -> None:
+    capture_host_budgets(monkeypatch)
     commit = 'a' * 40
     paths, global_config, project = _configs(tmp_path)
     _published_refs(monkeypatch, commit, {})
@@ -1657,6 +1704,29 @@ def test_watch_ci_translates_in_flight_expiry_and_makes_no_later_call(
     assert not paths.data_dir.exists()
 
 
+@pytest.mark.parametrize('status', [None, 503, 200])
+def test_package_index_failure_keeps_explicit_version(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, status: int | None
+) -> None:
+    package = PackageObservation('pypi', 'demo', ('Release',))
+    paths, g, p = _configs(tmp_path, package=package)
+    _published_refs(monkeypatch, 'b' * 40, {'v1.2.3': 'a' * 40, 'v2.0.0': 'b' * 40})
+    monkeypatch.setattr(_host, 'verify_destination', _verify_selected)
+    monkeypatch.setattr(_host, 'check_result', _successful_check)
+    _patch_clock(monkeypatch)
+
+    def _fail(_url: str, *, timeout: float | None = None) -> tuple[int, bytes]:
+        del timeout
+        if status is None:
+            raise PubanonError('transport failed')
+        return status, b'invalid'
+
+    monkeypatch.setattr(_package, '_fetch', _fail)
+    with pytest.raises(PubanonError) as caught:
+        _watch.watch_package(paths, g, p, version='1.2.3', timeout=45)
+    assert 'pubanon package watch --version 1.2.3' in (caught.value.recovery or '')
+
+
 def test_watch_ci_zero_timeout_starts_no_network_call(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -1698,7 +1768,9 @@ def test_watch_package_metadata_without_files_remains_incomplete_until_timeout(
         version: str,
         *,
         timeout: float | None = None,
+        command: str,
     ) -> PackageRelease:
+        del command
         assert timeout is not None
         assert timeout > 0
         return PackageRelease(version, ())
@@ -1854,7 +1926,9 @@ def test_watch_package_polls_absence_then_reports_published_files(
         version: str,
         *,
         timeout: float | None = None,
+        command: str,
     ) -> PackageRelease | None:
+        del command
         assert timeout is not None
         assert timeout > 0
         release_calls.append((index, name, version))
@@ -1915,7 +1989,8 @@ def test_watch_package_rejects_release_returned_after_deadline(
     clock = _patch_clock(monkeypatch)
     calls = 0
 
-    def _release(*_args: object, timeout: float | None = None) -> PackageRelease:
+    def _release(*_args: object, timeout: float | None = None, command: str) -> PackageRelease:
+        del command
         nonlocal calls
         assert timeout == 30
         calls += 1
@@ -1968,7 +2043,8 @@ def test_watch_package_translates_in_flight_release_expiry_and_stops(
         events.append('Release')
         return CheckVerdict('Release', 'success', 'success')
 
-    def release(*_args: object, timeout: float | None = None) -> Never:
+    def release(*_args: object, timeout: float | None = None, command: str) -> Never:
+        del command
         assert timeout is not None
         assert timeout > 0
         events.append('package release')

@@ -18,11 +18,12 @@ from pubanon._cli._context import ProjectContext, load_context
 from pubanon._cli._prepare import PrepareOptions, _plan_prepare_locked, prepare_locked
 from pubanon._errors import PubanonError
 from pubanon._run import run_git
-from pubanon._snapshots import _candidate, _discard, _records, _rewrite, _source, _store
+from pubanon._snapshots import _candidate, _discard, _history, _records, _rewrite, _source, _store
 from pubanon._terminal import escape
-from tests._cli import prepare
-from tests._git import git_env
+from tests._cli import PublishedLine, prepare
+from tests._git import git_bytes, git_env, git_text
 from tests._setup import configure
+from tests.snapshots.test_candidate import record_withdrawn_name
 
 
 def replacement_context(
@@ -82,7 +83,13 @@ def test_incomplete_prepare_recovery_selects_project(
 ) -> None:
     source = make_repo(files={'README.md': 'public\n'})
     _paths, _global_config, _project = configure(tmp_path, monkeypatch, source, project=name)
-    record = SimpleNamespace(replaces='a' * 40, tip=None, tag_intent='v1.0.0')
+    record = SimpleNamespace(
+        replaces='a' * 40,
+        replace_scope='one',
+        tip=None,
+        tag_intent=None,
+        prestate_tags={'v1.0.0': 'a' * 40, 'v1.0.1': 'a' * 40},
+    )
 
     def _paused(*_args: object, **_kwargs: object) -> SimpleNamespace:
         return record
@@ -95,6 +102,7 @@ def test_incomplete_prepare_recovery_selects_project(
     monkeypatch.setattr(_status, 'rewrite_status', _empty_status)
     assert _cli.main(['prepare', f'--project={name}']) == 0
     output = capsys.readouterr().out
+    assert 'v1.0.0, v1.0.1' in output
     command = output.split('Next: ', 1)[1].strip()
     argv = shlex.split(command)
     assert _arguments.build_parser().parse_args(argv[1:]).project == name
@@ -484,7 +492,7 @@ def test_prepare_latest_refuses_bad_untouched_ancestor_before_reporting_ready(
     assert _cli.main(['prepare', '--project', project.name, '--replace', 'latest', '--yes']) == 1
     captured = capsys.readouterr()
     assert 'history has identity problems' in captured.err
-    assert 'Rewrite ready' not in captured.out
+    assert 'Prepared snapshot' not in captured.out
     assert 'pubanon inspect' not in captured.out
     assert not (tmp_path / 'fake-gh-calls.jsonl').exists()
 
@@ -715,8 +723,17 @@ def test_prepare_replacement_uses_selected_publication_tags(
         assert record.tag_intent == expected
         assert record.tip == record.commit
         assert record.message == original.message
-        assert record.poststate_tags is not None
-        assert all(record.poststate_tags[tag] == record.commit for tag in tags)
+        expected_tags = tags or ('v2.0.0',)
+        assert record.poststate_tags == dict.fromkeys(expected_tags, record.commit)
+        if len(tags) > 1:
+            versions = ', '.join(sorted(tags))
+            assert f'Version: {versions}' in captured.out
+            assert _cli.main(['status', '--project', project.name]) == 0
+            assert f'Prepared: {versions}' in ' '.join(capsys.readouterr().out.split())
+            assert _cli.main(['show', 'prepared', '--project', project.name]) == 0
+            assert f'Snapshot {versions}' in capsys.readouterr().out
+            assert _cli.main(args) == 1
+            assert f'already prepared for {versions}' in capsys.readouterr().err
         assert 'Prepared snapshot' in captured.out
         assert 'Operation:' not in captured.out
         assert captured.out.count('Next:') == 1
@@ -901,6 +918,13 @@ def test_prepare_rewrite_gated_continuation_preserves_reprepare_inputs(
         assert f'--source {record.pinned.commit} --version 1.0.0' in error
         assert _records.load_rewrite(paths, project.name) is not None
 
+    assert _cli.main(['inspect', '--project', project.name]) == 0
+    output = capsys.readouterr().out
+    assert 'verification pending' in output
+    assert 'snapshot verified' not in output
+    assert 'no sensitive terms found' not in output
+    assert output.rstrip().endswith('Next: pubanon prepare --project=demo --continue')
+
 
 @pytest.mark.slow
 def test_prepare_rewrite_pause_and_continue_uses_saved_source(
@@ -934,6 +958,11 @@ def test_prepare_rewrite_pause_and_continue_uses_saved_source(
     manifest = directory / 'resolutions.toml'
     manifest.write_text(manifest.read_text().replace('action = "unresolved"', 'action = "keep"'))
     (directory / 'tree' / 'README.md').write_bytes(b'resolved\n')
+    assert _cli.main(['show', 'prepared', '--project', project.name]) == 1
+    error = capsys.readouterr().err
+    assert 'incomplete' in error
+    assert 'pubanon prepare --project=demo --continue' in error
+    assert 'discard' not in error
 
     def _forbidden(*_args: object, **_kwargs: object) -> None:
         pytest.fail('continuation tried to reselect source')
@@ -1129,6 +1158,115 @@ def test_prepare_version_uses_static_metadata_or_manual_entry(
     assert _prepare._publication_version(snapshot, requested) == expected
 
 
+def test_prepare_withdraw_after_accepts_a_locally_deleted_snapshot_on_main(
+    published_line: Callable[..., PublishedLine],
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    kept = line.commits[0]
+    _history.delete_publication(
+        line.paths, line.project, _history.select_publication(line.paths, line.project.name, kept)
+    )
+    assert kept not in {p.commit for p in _history.publications(line.paths, line.project.name)}
+    assert line.prepare('--withdraw-after', kept[:12]) == 0
+    assert line.candidate().replaces == kept
+
+
+def test_prepare_withdraw_after_allows_untagged_suffix_and_untagged_snapshot(
+    published_line: Callable[..., PublishedLine],
+) -> None:
+    line = published_line('3.2.0', None, None)
+    assert line.prepare('--withdraw-after', 'v3.2.0') == 0
+    record = line.candidate()
+    assert record.poststate_tags == {'v3.2.0': line.commits[0]}
+    assert record.tag_intent is None
+    assert record.tip == record.commit
+
+
+def test_prepare_withdraw_after_builds_one_commit_on_the_kept_release(
+    published_line: Callable[..., PublishedLine],
+) -> None:
+    line = published_line('3.1.0', '3.2.0', '3.3.0', '3.4.0')
+    source = line.project.source_path
+    (source / 'pyproject.toml').write_text('[project]\nversion = "3.5.0"\n')
+    git_bytes(source, 'add', 'pyproject.toml')
+    git_bytes(source, 'commit', '-qm', 'Set version')
+    assert line.prepare('--withdraw-after', 'v3.2.0') == 0
+    record = line.candidate()
+    assert record.replace_scope == 'withdraw'
+    assert record.replaces == line.commits[1]
+    assert git_text(line.store, 'show', '-s', '--format=%P', record.commit) == line.commits[1]
+    assert record.tree == git_text(source, 'rev-parse', 'HEAD^{tree}')
+    assert record.message == 'release: v3.5.0'
+    assert record.replayed == ()
+    assert record.tip == record.commit
+    assert record.poststate_tags == {
+        'v3.1.0': line.commits[0],
+        'v3.2.0': line.commits[1],
+        'v3.5.0': record.commit,
+    }
+
+
+@pytest.mark.parametrize('answer', ['y', 'n'])
+def test_prepare_withdraw_after_compares_new_paths_with_the_kept_release(
+    published_line: Callable[..., PublishedLine],
+    monkeypatch: pytest.MonkeyPatch,
+    capsys: pytest.CaptureFixture[str],
+    answer: str,
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    prompts: list[str] = []
+
+    def _answer(prompt: str) -> str:
+        prompts.append(prompt)
+        return 'c' if prompt.startswith('Use this selection?') else answer
+
+    monkeypatch.setattr('builtins.input', _answer)
+    result = _cli.main(
+        ['prepare', '--project', line.project.name, '--withdraw-after', line.commits[0][:12]]
+    )
+    output = capsys.readouterr()
+    assert result == (0 if answer == 'y' else 130)
+    assert 'Files not in v3.2.0\n  later.txt' in output.out
+    assert any('that were not in v3.2.0?' in prompt for prompt in prompts)
+    if answer == 'n':
+        assert 'No snapshot was created' in output.err
+        assert 'path reports' in output.err
+        assert _records.load_candidate(line.paths, line.project.name) is None
+        assert (line.paths.project_data(line.project.name) / 'new-paths.json').exists()
+
+
+def test_prepare_withdraw_after_keeps_an_alias_on_the_kept_commit(
+    published_line: Callable[..., PublishedLine],
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    kept = line.commits[0]
+    git_bytes(line.store, 'update-ref', 'refs/tags/stable', kept)
+    assert line.prepare('--withdraw-after', 'v3.2.0') == 0
+    assert line.candidate().poststate_tags == {'v3.2.0': kept, 'stable': kept}
+
+
+def test_prepare_withdraw_after_never_reuses_a_withdrawn_commit_id(
+    published_line: Callable[..., PublishedLine], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_candidate.time, 'time', lambda: 1700000000)
+    line = published_line('3.2.0', None)
+    old = line.commits[-1]
+    raw = git_bytes(line.store, 'cat-file', 'commit', old)
+    archived = git_text(
+        line.store,
+        'hash-object',
+        '-w',
+        '-t',
+        'commit',
+        '--stdin',
+        input_bytes=raw.replace(b'1700000000 ', b'1700000001 '),
+    )
+    assert archived != old
+    git_bytes(line.store, 'update-ref', _records.publication_ref(archived), archived)
+    assert line.prepare('--withdraw-after', 'v3.2.0') == 0
+    assert line.candidate().commit not in {*line.commits, archived}
+
+
 def test_prepare_yes_allows_first_release_new_paths_without_stdin(
     tmp_path: Path,
     make_repo: Callable[..., Path],
@@ -1271,3 +1409,93 @@ def test_prepare_ignores_files_but_blocks_references_in_makefile(
         store = _store.candidate_store_path(paths, project.name)
         snapshot = _source.read_snapshot(store, record.commit, git_dir=store)
         assert [entry.path for entry in snapshot] == ['Makefile']
+
+
+@pytest.mark.parametrize(
+    ('case', 'error'),
+    [
+        ('tip', 'nothing is published after v3.2.0; use pubanon prepare'),
+        ('latest', 'selector'),
+        ('alias', 'selector'),
+        ('unknown', 'selector'),
+        ('superseded', 'outside published main'),
+        ('merge', 'not linear'),
+        ('3.2.0', 'already published'),
+        ('3.4.0', 'already published'),
+        ('retired', 'was withdrawn'),
+    ],
+)
+def test_prepare_withdraw_after_refusals(
+    published_line: Callable[..., PublishedLine],
+    case: str,
+    error: str,
+    capsys: pytest.CaptureFixture[str],
+) -> None:
+    versions = ('3.1.0', '3.2.0') if case == 'tip' else ('3.2.0', '3.4.0')
+    line = published_line(*versions)
+    kept, tip = line.commits
+    selector = 'v3.2.0'
+    version = '3.5.0'
+    if case == 'tip':
+        selector = tip[:12]
+    elif case == 'latest':
+        selector = 'latest'
+    elif case == 'alias':
+        git_bytes(line.store, 'update-ref', 'refs/tags/stable', kept)
+        selector = 'stable'
+    elif case == 'unknown':
+        selector = 'v9.9.9'
+    elif case == 'superseded':
+        git_bytes(line.store, 'update-ref', 'refs/heads/main', kept)
+        git_bytes(line.store, 'update-ref', '-d', 'refs/tags/v3.4.0')
+        selector = tip[:12]
+    elif case == 'merge':
+        merged = git_text(
+            line.store, 'commit-tree', f'{tip}^{{tree}}', '-p', tip, '-p', kept, '-m', 'Merge'
+        )
+        git_bytes(line.store, 'update-ref', 'refs/heads/main', merged)
+    elif case == 'retired':
+        record_withdrawn_name(line.paths, line.project, 'v3.5.0')
+    else:
+        version = case
+    assert line.prepare('--withdraw-after', selector, '--version', version) == 1
+    assert error in capsys.readouterr().err
+    line.assert_nothing_retained()
+
+
+@pytest.mark.parametrize('mode', ['new', 'one', 'all', 'withdraw'])
+def test_every_prepare_mode_refuses_a_withdrawn_version_only_for_its_destination(
+    published_line: Callable[..., PublishedLine], mode: str, capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = published_line(None, '3.2.0')
+    options = {
+        'new': [],
+        'one': ['--replace', line.commits[0][:12]],
+        'all': ['--replace', 'all'],
+        'withdraw': ['--withdraw-after', line.commits[0][:12]],
+    }[mode]
+    record_withdrawn_name(line.paths, line.project, 'v3.4.0')
+    assert line.prepare(*options, '--version', '3.4.0') == 1
+    assert (
+        f'v3.4.0 was withdrawn from {line.project.owner}/{line.project.repo}; '
+        'a withdrawn version cannot be published again'
+    ) in capsys.readouterr().err
+    line.assert_nothing_retained()
+    _config.save_project(line.paths, replace(line.project, repo='another-repo'))
+    assert line.prepare(*options, '--version', '3.4.0') == 0
+    record = line.candidate()
+    assert _records.candidate_poststate(record)[1]['v3.4.0'] == record.commit
+    if mode == 'all':
+        assert git_text(line.store, 'show', '-s', '--format=%P', record.commit) == ''
+
+
+def test_withdraw_after_refuses_a_kept_alias_in_the_new_tag_namespace(
+    published_line: Callable[..., PublishedLine], capsys: pytest.CaptureFixture[str]
+) -> None:
+    line = published_line('3.2.0', '3.4.0')
+    git_bytes(line.store, 'update-ref', 'refs/tags/v3.5.0/archive', line.commits[0])
+    assert line.prepare('--withdraw-after', 'v3.2.0', '--version', '3.5.0') == 1
+    error = capsys.readouterr().err
+    assert 'v3.5.0 conflicts with v3.5.0/archive' in error
+    assert 'choose another version' in error
+    line.assert_nothing_retained()

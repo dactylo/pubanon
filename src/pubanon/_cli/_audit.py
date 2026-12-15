@@ -20,7 +20,7 @@ _AUDIT_COMMAND = 'pubanon audit --remote'
 
 
 def _audit_actions(ctx: _context.ProjectContext, destination: _host.Destination) -> None:
-    """Check the final repository's Actions content and offer to delete matching logs."""
+    """Check Actions in the final repository and offer to delete matching logs."""
     g, p = ctx.global_config, ctx.project
     account = g.accounts[p.host]
     derived = _config.derived_private_terms(ctx.paths, p, os.environ)
@@ -49,11 +49,9 @@ def _audit_report(
     verified_against_host: bool,
 ) -> list[str]:
     """Return current-policy findings over the local published history."""
-    if main is None:
+    if main is None and not tags:
         return ['No recorded snapshot history to check.']
-    commits = _audit.published_commits(ctx.paths, ctx.project.name, new=main)
-    if not commits:
-        return ['No recorded snapshot history to check.']
+    commits = _audit.published_commits(ctx.paths, ctx.project.name, new=main) if main else ()
     derived = _config.derived_private_terms(ctx.paths, ctx.project, os.environ)
     rules = _config.assemble_rules(ctx.global_config, ctx.project, derived)
     result = _audit.audit_history(
@@ -78,7 +76,9 @@ def _audit_report(
         finding.rule_class is RuleClass.IDENTITY_CRITICAL for finding in result.findings
     )
     lines.extend(f'identity problem: {escape(problem)}' for problem in result.identity_problems)
-    if result.identity_problems:
+    if main is None:
+        lines.append('Tags remain without main history. Commit contents were not checked.')
+    elif result.identity_problems:
         lines.append('Content auditing could not be completed reliably.')
         lines.append(
             guidance(
@@ -107,9 +107,13 @@ def _audit_report(
 
 
 def command_audit(args: argparse.Namespace) -> None:
-    """Audit published history; with --remote, verify host refs and check Actions logs.
+    """Audit published history and optionally check host refs and Actions logs.
 
-    Remote audits offer confirmed deletion of Actions logs with findings.
+    With `--remote`, ask before deleting Actions logs that contain findings.
+
+    Args:
+        args: Parsed `audit` options. `project` selects the registration and
+            `remote` adds host verification and Actions log review.
 
     Raises:
         PubanonError: Configuration, saved history, host verification, or

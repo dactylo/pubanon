@@ -106,13 +106,13 @@ def test_draft_description_without_metadata_allows_blank(
 
 
 def test_required_check_default_round_trips_names_containing_commas(answers: Script) -> None:
-    current = ('quality', 'tests (ubuntu-24.04, 3.13)')
+    current = ('None', ' quality ', 'tests (ubuntu-24.04, 3.13)')
     answers(
         [
             (
                 (
                     'Required CI checks (comma separated, blank to keep, none to clear) '
-                    '[quality,"tests (ubuntu-24.04, 3.13)"]: '
+                    '[None, quality ,"tests (ubuntu-24.04, 3.13)"]: '
                 ),
                 '',
             ),

@@ -11,8 +11,10 @@ from typing import TYPE_CHECKING, NoReturn, Protocol, cast, override
 from pubanon._remote import _watch
 from pubanon._terminal import (
     color_enabled,
+    escape,
     style,
 )
+from pubanon._vendor.strictargs import StrictParser
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -188,48 +190,6 @@ def _add_list_parser(commands: _Commands) -> None:
     cleanup.add_argument('--yes', action='store_true', help='remove without confirmation')
 
 
-def _add_prepare_parser(commands: _Commands) -> None:
-    """Add preparation and saved-rewrite continuation options."""
-    prepare = _add_command_parser(commands, 'prepare', _COMMAND_HELP['prepare'])
-    prepare.add_argument(
-        '--source',
-        default=None,
-        metavar='REV',
-        help='committed revision to prepare (working changes are excluded) (default: HEAD)',
-    )
-    prepare.add_argument(
-        '--replace',
-        nargs='?',
-        const='latest',
-        metavar='SELECTOR',
-        help='correct a published release (default: latest); use all to start over',
-    )
-    prepare.add_argument(
-        '--continue',
-        dest='continue_rewrite',
-        action='store_true',
-        help='resume the saved publication rewrite',
-    )
-    prepare.add_argument(
-        '--version',
-        help='release version X.Y.Z (default: selected committed pyproject.toml version)',
-    )
-    prepare.add_argument('--message', metavar='MSG', help='publication commit message')
-    prepare.add_argument(
-        '--acknowledge-new-paths',
-        action='store_true',
-        help='approve all newly included files after reviewing the list',
-    )
-    prepare.add_argument(
-        '--yes',
-        action='store_true',
-        help=(
-            'prepare without ordinary confirmations; cannot approve file choices '
-            'or newly included files'
-        ),
-    )
-
-
 def _add_release_page_options(parser: argparse.ArgumentParser) -> None:
     """Add the mutually exclusive release-page overrides shared by publish and run."""
     page = parser.add_mutually_exclusive_group()
@@ -241,7 +201,10 @@ def _add_release_page_options(parser: argparse.ArgumentParser) -> None:
     page.add_argument(
         '--no-release-page',
         action='store_true',
-        help='publish without creating or looking up a release page',
+        help=(
+            'skip release page creation and notes updates. Required immutability checks '
+            'and deletion of withdrawn pages still apply'
+        ),
     )
     page.add_argument(
         '--release-notes-file',
@@ -302,31 +265,30 @@ def _help_color_context() -> Generator[None]:
             os.environ['PYTHON_COLORS'] = previous
 
 
-class _ArgumentParser(argparse.ArgumentParser):
-    """Group command options and style parser errors."""
+class _ArgumentParser(StrictParser):
+    """Group command options, require full long options, and style parser errors."""
 
     def _resolved_option(self, option: str) -> argparse.Action | None:
-        """Resolve an option using this parser's accepted long-option prefixes."""
+        """Resolve an option spelled exactly as this parser registers it."""
         for action in self._actions:
             if option in action.option_strings:
                 return action
-        if not self.allow_abbrev or not option.startswith('--'):
-            return None
-        matches = [
-            action
-            for action in self._actions
-            for name in action.option_strings
-            if name.startswith('--') and name.startswith(option)
-        ]
-        return matches[0] if len(matches) == 1 else None
+        return None
 
     def add_common_options(self, *, root: bool = False, project: bool = True) -> None:
-        """Register shared options without nested defaults hiding parent selections."""
+        """Register shared options without nested defaults hiding parent selections.
+
+        Args:
+            root: Register root defaults and `--version`. Nested parsers
+                suppress defaults to preserve earlier selections.
+            project: Whether to register `--project` on this parser.
+        """
         self._optionals.title = 'common options'
         if project:
             self.add_argument(
                 '-p',
                 '--project',
+                type=_nonempty,
                 metavar='NAME',
                 default=None if root else argparse.SUPPRESS,
                 help='registered project name',
@@ -367,7 +329,7 @@ class _ArgumentParser(argparse.ArgumentParser):
             SystemExit: Always, with exit status 2.
         """
         self.print_usage(sys.stderr)
-        rendered = f'{self.prog}: error: {message}'
+        rendered = f'{self.prog}: error: {escape(message)}'
         self.exit(2, style(rendered, 'error', stream=sys.stderr) + '\n')
 
     @override
@@ -377,7 +339,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 
         Args:
             formatter: Formatter to use on Python 3.15 or newer; ignored on
-                older Python versions. None uses the parser's default
+                older Python versions. `None` uses the parser's default
                 formatter.
         """
         if sys.version_info >= (3, 15):
@@ -391,7 +353,7 @@ class _ArgumentParser(argparse.ArgumentParser):
 
         Args:
             formatter: Formatter to use on Python 3.15 or newer; ignored on
-                older Python versions. None uses the parser's default
+                older Python versions. `None` uses the parser's default
                 formatter.
         """
         if sys.version_info >= (3, 15):
@@ -399,7 +361,16 @@ class _ArgumentParser(argparse.ArgumentParser):
         return super().format_usage()
 
     def selected_color_mode(self, arguments: list[str]) -> str:
-        """Find the last color option accepted at its parser level."""
+        """Find the last valid color mode before the option terminator.
+
+        Args:
+            arguments: Command-line tokens after the executable, including any
+                subcommands. Only options registered at their parser level
+                count.
+
+        Returns:
+            The last accepted mode, or `auto` if none was found.
+        """
         mode = 'auto'
         parser = self
         index = 0
@@ -445,7 +416,8 @@ class _RootParser(_ArgumentParser):
         """Render top-level help with grouped commands and common options.
 
         Args:
-            formatter: Formatter to use, or None to create one for this parser.
+            formatter: Formatter to use, or `None` to create one for this
+                parser.
         """
         if formatter is None:
             formatter = self._get_formatter()
@@ -462,6 +434,61 @@ class _RootParser(_ArgumentParser):
         formatter.end_section()
         formatter.add_text(self.epilog)
         return formatter.format_help()
+
+
+def _nonempty(value: str) -> str:
+    """Reject a missing name or revision supplied as an empty argument."""
+    if not value:
+        raise argparse.ArgumentTypeError('must not be empty')
+    return value
+
+
+def _add_prepare_parser(commands: _Commands) -> None:
+    """Add preparation and saved-rewrite continuation options."""
+    prepare = _add_command_parser(commands, 'prepare', _COMMAND_HELP['prepare'])
+    prepare.add_argument(
+        '--source',
+        type=_nonempty,
+        default=None,
+        metavar='REV',
+        help='committed revision to prepare (working changes are excluded) (default: HEAD)',
+    )
+    prepare.add_argument(
+        '--replace',
+        nargs='?',
+        const='latest',
+        metavar='SELECTOR',
+        help='correct a published release (default: latest); use all to start over',
+    )
+    prepare.add_argument(
+        '--withdraw-after',
+        metavar='REF',
+        help='keep this published version tag or commit prefix and withdraw later publications',
+    )
+    prepare.add_argument(
+        '--continue',
+        dest='continue_rewrite',
+        action='store_true',
+        help='resume the saved publication rewrite',
+    )
+    prepare.add_argument(
+        '--version',
+        help='release version X.Y.Z (default: selected committed pyproject.toml version)',
+    )
+    prepare.add_argument('--message', metavar='MSG', help='publication commit message')
+    prepare.add_argument(
+        '--acknowledge-new-paths',
+        action='store_true',
+        help='approve all newly included files after reviewing the list',
+    )
+    prepare.add_argument(
+        '--yes',
+        action='store_true',
+        help=(
+            'prepare without ordinary confirmations; cannot approve file choices '
+            'or newly included files'
+        ),
+    )
 
 
 def _positive_release_limit(value: str) -> int:
@@ -590,13 +617,14 @@ def _validate_release_options(parser: argparse.ArgumentParser, args: argparse.Na
 
 
 def build_parser() -> _RootParser:
-    """Build the argument parser."""
+    """Build the pubanon command tree with shared and command-specific options."""
     parser = _RootParser(
         prog='pubanon',
         formatter_class=argparse.RawDescriptionHelpFormatter,
         description=(
-            'Initial workflow: setup -> init\n'
-            'Staged route: prepare -> inspect -> stage push -> stage watch -> publish\n'
+            'Initial workflow: setup -> init -> repo create (if needed)\n'
+            'Staged route: prepare -> inspect -> stage push -> stage watch (if configured) '
+            '-> publish\n'
             'Direct route: prepare -> inspect -> publish'
         ),
     )
@@ -746,6 +774,10 @@ def build_parser() -> _RootParser:
 def validate_options(parser: argparse.ArgumentParser, args: argparse.Namespace) -> None:
     """Reject conflicting modes before dispatch.
 
+    Args:
+        parser: Root parser used to parse the command and report usage errors.
+        args: Namespace returned by that parser for the same invocation.
+
     Raises:
         SystemExit: An absent command or incompatible options produce parser
             error exit 2.
@@ -774,11 +806,14 @@ def validate_options(parser: argparse.ArgumentParser, args: argparse.Namespace) 
         parser.error('--resolve cannot be combined with release page options')
     if args.command == 'release':
         _validate_release_options(parser, args)
+    if args.command == 'prepare' and args.withdraw_after is not None and args.replace is not None:
+        parser.error('--withdraw-after cannot be combined with --replace')
     if (
         args.command == 'prepare'
         and args.continue_rewrite
         and (
             args.replace is not None
+            or args.withdraw_after is not None
             or args.source is not None
             or args.version is not None
             or args.message is not None

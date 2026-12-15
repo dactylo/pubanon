@@ -47,10 +47,10 @@ def _inspection_details(
         lines.extend(['  ' + terminal_field('Snapshot', snapshot), ''])
     lines.append(terminal_field('Review copy', display_path(selected)))
     if verbose_enabled():
-        older = [copy for copy in copies if copy != selected]
-        if older:
-            lines.extend(['', style('Directories from earlier snapshots', 'heading')])
-            lines.extend(f'  {display_path(copy)}' for copy in older)
+        others = [copy for copy in copies if copy != selected]
+        if others:
+            lines.extend(['', style('Other review copies', 'heading')])
+            lines.extend(f'  {display_path(copy)}' for copy in others)
         lines.append(guidance('Remove review copies with `pubanon clean`.'))
     return '\n'.join(lines)
 
@@ -191,11 +191,18 @@ def inspection_copy(
 
 
 def command_inspect(args: argparse.Namespace) -> None:
-    """Materialize or report one retained snapshot inspection.
+    """Inspect a snapshot or list preserved review copies.
+
+    Args:
+        args: Parsed `inspect` options for `project`. Set at most one of
+            `published`, for a saved publication, and `rewritten`, for a
+            rewritten commit. With neither, inspect the prepared snapshot. If
+            none is prepared, list any preserved copies unless refreshing.
+            `refresh` replaces the selected directory, including local edits.
 
     Raises:
-        PubanonError: The selected snapshot cannot be verified, reported, or
-            materialized.
+        PubanonError: Selection, verification, reporting or materialization
+            fails, or there is no snapshot or eligible listing to show.
     """
     paths = _config.derive_paths(os.environ)
     name = _context.project_name(paths, args.project)
@@ -212,6 +219,8 @@ def command_inspect(args: argparse.Namespace) -> None:
                 paths, name, refresh=args.refresh or args.rewritten is not None
             )
             return
+        if record.replaces is not None and record.tip is None:
+            _context.refuse_retained_rewrite(paths, name, record)
         proof = _verification.prove_objects(paths, name, record)
         if args.rewritten is not None:
             _inspect_rewritten_copy(ctx, proof, args.rewritten, refresh=args.refresh)

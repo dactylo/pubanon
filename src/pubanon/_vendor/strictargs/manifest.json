@@ -1,0 +1,9 @@
+{
+  "version": "0.1.0",
+  "files": {
+    "src/pubanon/_vendor/strictargs/__init__.py": "f9246dc7db4db42640e20627649f50a6e012812ff0bef5ad595264da32ac4c34",
+    "src/pubanon/_vendor/strictargs/_parser.py": "9c4467a05bfae7bfd592429f05009126099f42653361bea926613086b7c1e40b",
+    "tests/strictargs/__init__.py": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+    "tests/strictargs/test_parser.py": "f2401d4c00e3386c0c18cb5de16c0d081ef479bcffe4bb7ded1169e3afc2b114"
+  }
+}

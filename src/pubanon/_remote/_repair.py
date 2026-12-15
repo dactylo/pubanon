@@ -164,8 +164,11 @@ def check_store_repair_candidate(paths: Paths, project: str) -> None:
             recovery='pubanon publish --resolve',
         )
     raise PubanonError(
-        'cannot repair the store while a prepared snapshot is retained; '
-        'a later pubanon prepare rebuilds the discarded snapshot',
+        'cannot repair the store while a prepared snapshot is retained',
+        fact=(
+            'before discarding, record the source commit, version, message and any '
+            'rewrite choices you want to use again with pubanon prepare'
+        ),
         recovery='pubanon discard, then pubanon repo restore --to local',
     )
 
@@ -202,6 +205,7 @@ def rebuild_store(
             invalid, refs race, or a read or write fails. Failures after atomic
             installation explicitly state that local refs may have changed;
             no rollback or provenance guarantee is provided.
+        OperationCanceled: The user declines to replace the local refs.
     """
     g, p = configs
     check_store_repair_candidate(paths, p.name)

@@ -30,8 +30,9 @@ class _FailingStream(io.StringIO):
 
 
 @pytest.mark.parametrize('windows', [False, True])
-def test_broken_pipe_is_closure_everywhere(windows: bool) -> None:
-    assert _is_downstream_closure(BrokenPipeError(), windows=windows)
+def test_broken_pipe_is_closure_everywhere(windows: bool, monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_downstream, '_WINDOWS', windows)
+    assert _is_downstream_closure(BrokenPipeError())
 
 
 def test_closable_stdout_flushes_when_leaving_by_system_exit(
@@ -113,22 +114,26 @@ def test_closable_stdout_silences_a_closed_descriptor(
     assert silenced == [original]
 
 
-def test_einval_is_closure_only_on_windows() -> None:
+def test_einval_is_closure_only_on_windows(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_downstream, '_WINDOWS', True)
     error = OSError(errno.EINVAL, 'Invalid argument')
-    assert _is_downstream_closure(error, windows=True)
-    assert not _is_downstream_closure(error, windows=False)
+    assert _is_downstream_closure(error)
+    monkeypatch.setattr(_downstream, '_WINDOWS', False)
+    assert not _is_downstream_closure(error)
 
 
-def test_flush_latches_windows_einval() -> None:
-    output = _ClosableTextOutput(_FailingStream(OSError(errno.EINVAL, 'closed')), windows=True)
+def test_flush_latches_windows_einval(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_downstream, '_WINDOWS', True)
+    output = _ClosableTextOutput(_FailingStream(OSError(errno.EINVAL, 'closed')))
 
     output.flush()
     output.flush()
     assert output.closed_downstream
 
 
-def test_flush_propagates_unrelated_errno() -> None:
-    output = _ClosableTextOutput(_FailingStream(OSError(errno.EBADF, 'bad')), windows=True)
+def test_flush_propagates_unrelated_errno(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_downstream, '_WINDOWS', True)
+    output = _ClosableTextOutput(_FailingStream(OSError(errno.EBADF, 'bad')))
 
     with pytest.raises(OSError, match='bad'):
         output.flush()
@@ -136,7 +141,7 @@ def test_flush_propagates_unrelated_errno() -> None:
 
 def test_other_attributes_come_from_the_wrapped_stream() -> None:
     stream = io.StringIO()
-    output = _ClosableTextOutput(stream, windows=False)
+    output = _ClosableTextOutput(stream)
 
     assert output.getvalue is not None
     output.write('kept')
@@ -147,17 +152,21 @@ def test_silence_descriptor_reports_streams_without_descriptors() -> None:
     assert not _silence_descriptor(io.StringIO())
 
 
-def test_unrelated_errno_is_not_closure() -> None:
-    assert not _is_downstream_closure(OSError(errno.EBADF, 'bad'), windows=True)
+def test_unrelated_errno_is_not_closure(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(_downstream, '_WINDOWS', True)
+    assert not _is_downstream_closure(OSError(errno.EBADF, 'bad'))
 
 
 @pytest.mark.parametrize(
     ('error', 'windows'),
     [(BrokenPipeError(), False), (OSError(errno.EINVAL, 'closed'), True)],
 )
-def test_write_latches_closure_and_discards_later_text(error: OSError, windows: bool) -> None:
+def test_write_latches_closure_and_discards_later_text(
+    error: OSError, windows: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_downstream, '_WINDOWS', windows)
     stream = _FailingStream(error)
-    output = _ClosableTextOutput(stream, windows=windows)
+    output = _ClosableTextOutput(stream)
 
     assert output.write('first') == len('first')
     assert output.write('second') == len('second')
@@ -169,8 +178,11 @@ def test_write_latches_closure_and_discards_later_text(error: OSError, windows: 
     ('error', 'windows'),
     [(OSError(errno.EINVAL, 'closed'), False), (OSError(errno.EBADF, 'bad'), True)],
 )
-def test_write_propagates_errors_that_are_not_closure(error: OSError, windows: bool) -> None:
-    output = _ClosableTextOutput(_FailingStream(error), windows=windows)
+def test_write_propagates_errors_that_are_not_closure(
+    error: OSError, windows: bool, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(_downstream, '_WINDOWS', windows)
+    output = _ClosableTextOutput(_FailingStream(error))
 
     with pytest.raises(OSError, match=r'closed|bad') as raised:
         output.write('text')
@@ -230,7 +242,7 @@ def test_writelines_stops_consuming_after_closure() -> None:
             consumed.append(index)
             yield f'{index}\n'
 
-    output = _ClosableTextOutput(_FailingStream(BrokenPipeError()), windows=False)
+    output = _ClosableTextOutput(_FailingStream(BrokenPipeError()))
     output.writelines(lines())
     assert consumed == [0]
 

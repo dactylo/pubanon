@@ -5,8 +5,8 @@ installing the command, see the [README](../README.md#installation).
 
 ## Set up a development checkout
 
-Provide Python 3.13 or newer, uv 0.13.6, Taplo 0.10.0, and shfmt 3.14.1 on `PATH`. The native tools
-stay separate from the Python environment; their versions match CI.
+Provide Python 3.13 or newer, uv 0.13.10, Taplo 0.10.0, and shfmt 3.14.1 on `PATH`. The native
+tools stay separate from the Python environment; their versions match CI.
 
 ```sh
 make setup
@@ -65,7 +65,7 @@ parallel. `package` starts after those jobs pass; `hosted-validation` reports th
 hosted run, including failures.
 
 The test matrix covers Python 3.13 to 3.15 on Linux and Python 3.13 on macOS and Windows. All test
-jobs have a one-hour hang guard, on local and hosted runners, in quick and full runs.
+jobs have a two-hour hang guard, on local and hosted runners, in quick and full runs.
 
 ### Choose a run
 
@@ -86,14 +86,19 @@ one. Push runs are never cancelled, because release automation needs the tagged 
 
 ### Release automation
 
-The [Start release workflow](../.github/workflows/release-start.yml) runs after each successful
-push run of CI on `main`. When the commit carries its version tag, it starts the
+In a public repository, the [Start release workflow](../.github/workflows/release-start.yml) checks
+each successful push run of CI on `main`. When the commit carries its version tag, it starts the
 [Release workflow](../.github/workflows/release.yml) on that tag. Release publishes CI's
-distributions to PyPI, then publishes the version's draft release page.
+distributions to PyPI, then publishes the draft release page.
 
-To publish a tagged commit by hand, run Release from the Actions tab on its tag. If a release run
-fails, rerun that run instead of starting a new one. Keep the publishing job's name,
-`Publish to PyPI`: `release_checks` names it so `pubanon package watch` can find the release run.
+Private repositories skip the automatic start. To publish manually, run Release from the Actions
+tab on the version tag after CI passes. Do this before `pubanon repo reveal` if you configured
+[package observation](guide.md#package-observation), or defer that configuration until after
+reveal.
+
+If a release run fails, rerun that run instead of starting a new one. Keep the publishing job's
+name, `Publish to PyPI`: `release_checks` names it so `pubanon package watch` can find the release
+run.
 
 ## Update dependencies
 

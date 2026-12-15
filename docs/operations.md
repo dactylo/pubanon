@@ -20,23 +20,23 @@ attention. See the [publication guide](guide.md) for complete publication paths.
 
 ## Recover first
 
-- If pubanon reports that no push was attempted, correct the reported problem and rerun the same
-  command.
+- If pubanon reports that no push was attempted, follow its recovery instruction. See
+  [publication recovery](#publication) for stops during a withdrawal.
 - If a push may have been sent but pubanon could not verify the result, run
   `pubanon publish --resolve`. Do not resend or discard the snapshot first.
 - If pubanon verified the publication but could not finish its local records, correct the local
   write problem and run `pubanon publish --resolve`.
-- If the code was published but its release page was not created or verified, run the reported
-  `pubanon release create TAG` command. It succeeds without another write if the page now matches.
+- If a page creation failure reports a `pubanon release create TAG` command, run it. If the page
+  already matches, it succeeds without another write.
 - For replacement conflicts, interrupted watches, reveal, staging, and other cases, follow the
   [detailed recovery steps](#retrying-an-interrupted-command).
 
 ## Retrying an interrupted command
 
-The usual recovery is to correct the reported condition and rerun the same command. A rerun
-re-verifies current facts and never silently selects new source content, rebuilds a retained
-snapshot, changes a planned tag mapping, reuses a package version, or adds a stage. A retained
-replacement may move or remove tags only as already reviewed in that snapshot.
+Follow the reported recovery. If pubanon asks you to rerun the command, it re-verifies current
+facts and never silently selects new source content, rebuilds a retained snapshot, changes a
+planned tag mapping, reuses a package version, or adds a stage. A retained replacement may move or
+remove tags only as already reviewed in that snapshot.
 
 pubanon repeats a GitHub read up to twice, after 2 and then 4 seconds, when GitHub answers it with
 a server error (HTTP 500, 502, 503, or 504). It never repeats a change. When the error remains,
@@ -54,11 +54,20 @@ check [GitHub's status page](https://www.githubstatus.com/), wait, and rerun the
 
 ### Publication
 
-- If `publish` fails or you decline before the push, the snapshot remains available. Correct the
-  reported condition and rerun `publish`.
+- If `publish` stops before the push, the snapshot remains available. Follow the reported recovery
+  before retrying.
+- A withdrawal stops before the push if a rules check fails, the page selection changes, a deletion
+  is refused or interrupted, or pubanon cannot verify that the pages are gone. Look for
+  `No push was attempted.` and the outcomes of any approved pages for that attempt. Correct the
+  reported condition and run `pubanon publish` to preview again.
+- If a push is refused and pubanon verifies that `main` and the affected tags are unchanged, fix
+  the refusal and run `pubanon publish`. If the report also shows unrelated changes on GitHub, run
+  `pubanon repo verify` as directed. For a withdrawal, use the page outcomes to see which deletions
+  occurred even though the push was refused.
 - If pubanon cannot tell whether a sent push succeeded, run `pubanon publish --resolve`. Do not
-  resend or discard first. Resolution reads the recorded destination and either records success or
-  confirms that nothing changed.
+  resend or discard first. Resolution can verify that the push landed, verify that `main` and the
+  affected tags are at their saved values, or report an indeterminate result. Deleted release pages
+  and their attached files stay gone regardless of the Git result.
 - If pubanon reports that publication was verified on the host but local finalization is
   incomplete, the publication has landed. Do not publish a new snapshot or discard the recovery
   record. Correct the reported local write failure, then run `pubanon publish --resolve`, which
@@ -68,11 +77,36 @@ check [GitHub's status page](https://www.githubstatus.com/), wait, and rerun the
   unknown: run `pubanon publish --resolve`. If the result was already confirmed, pubanon reports
   the success, and keeps what `publish --resolve` needs if local records were still being finished.
 
+#### Finish a release page
+
+After confirming publication, `pubanon publish --resolve` looks up release pages only if they are
+currently enabled for the project. It never creates or edits a page. If you requested a page for
+just this publication, check it yourself with `pubanon release show TAG`.
+
+- For a missing page, run `pubanon release create TAG`.
+- For an existing page that needs notes from a corrected release, run
+  `pubanon release edit TAG --refresh-notes`. A withdrawal leaves any existing page for the new
+  version alone.
+
+If you supplied `--release-notes-file` when publishing, reuse that file with `--notes-file FILE` on
+`release create` or `release edit`. On edit, use it in place of `--refresh-notes`. See
+[Add or fix a page later](guide.md#add-or-fix-a-page-later).
+
 ### Workflows and repository creation
 
-- If `run NAME` stops, rerun the same invocation. Completed publication is recognized by its exact
-  version, and only the declared later stages run. If you edit the workflow declaration, the next
-  invocation uses the new sequence. Review its printed stages before proceeding.
+If `run NAME` stops before publication, follow the reported recovery and rerun the workflow. If the
+push outcome is unknown, [resolve it first](#publication). Once pubanon finishes recording
+publication, it removes the prepared snapshot. How you resume depends on whether you published a
+tag.
+
+- **Tagged release.** Rerun with the exact version, for example `pubanon run ship --version 0.1.0`
+  for `v0.1.0`. When the tag points to the same commit locally and on GitHub, pubanon resumes with
+  the stages after `publish`. It can first create a missing page if pages are enabled or you pass
+  `--release-page` or `--release-notes-file FILE`. Use `--no-release-page` to skip that step.
+- **Untagged release.** Run the remaining commands listed in the recovery message individually.
+
+A rerun uses the current workflow declaration. Review the printed stages if you edited it.
+
 - If repository creation may be partial, rerun `pubanon repo create`. It checks an existing empty
   repository without changing it and reports any configuration mismatch.
 - If the host is an empty or exact-prefix restoration, run `pubanon repo restore --to remote`.
@@ -158,7 +192,10 @@ that write files need a separate writable directory.
 For a completed replacement, ordinary `inspect` materializes the resulting tip.
 `pubanon inspect --rewritten v0.2.0` selects an intermediate corrected or replayed release by its
 moved tag; a rewritten commit prefix also works. This selection is separate from `--published`,
-which reads confirmed history. Staging sends the completed tip, not an intermediate inspection.
+which reads confirmed history. Staging sends the completed tip and shows the tags on that commit.
+
+If `inspect` reports verification pending after replay, run `pubanon prepare --continue` to repeat
+the final checks before staging or publishing.
 
 Use `pubanon status` to see local publication state and anything that affects the snapshot; add
 `--remote` to compare with GitHub. Every command that changes GitHub shows its exact target and
@@ -177,9 +214,12 @@ pubanon show v0.1.0 --verbose
 unambiguous. For published snapshots, `show` accepts `latest` for the most recent publication, a
 tag such as `v0.1.0`, or an unambiguous commit prefix. A tag selects the commit it points to now.
 If the tag no longer exists, pubanon looks for a saved record with that version and reports an
-ambiguity when several match. Superseded snapshots are no longer part of the published history;
-select them by commit prefix. `pubanon show v0.1.0 --verbose` gives the exact publication and
-source commit IDs, saved destination, visibility when published, and local confirmation time.
+ambiguity when several match. If a prefix matches different prepared and published commits, use
+`pubanon show prepared` or give a longer published commit prefix.
+
+Superseded snapshots are no longer part of the published history; select them by commit prefix.
+`pubanon show v0.1.0 --verbose` gives the exact publication and source commit IDs, saved
+destination, visibility when published, and local confirmation time.
 
 The first confirmation is stored in UTC and displayed in your local time with seconds and a
 timezone; it is distinct from the Git author date.
@@ -299,11 +339,24 @@ preparation or publication recovery, resolve that work first. A failure during d
 what has completed; follow any recovery instruction, then rerun `clean` for remaining superseded
 snapshots.
 
+`clean` and `delete` keep `withdrawals.toml` in the project's private data, even when the withdrawn
+snapshots themselves are removed.
+
 `discard` removes the retained snapshot, its review copies, and any paused rewrite state and
 conflict export. It never changes published history, confirmed records, or their archive bookmarks.
-If a push outcome is unknown, ordinary discard refuses because the snapshot contains the evidence
-needed by `publish --resolve`. Use `discard --force` only when you deliberately abandon that
-evidence after checking the host yourself.
+If Git cannot remove the snapshot reference, fix the reported Git error and rerun
+`pubanon discard`.
+
+If pubanon cannot read the snapshot record, restore access first. An unknown push outcome blocks
+ordinary discard because the snapshot contains the evidence needed by `publish --resolve`. Use
+`discard --force` only when you deliberately abandon that evidence after checking the host
+yourself.
+
+When you discard a prepared withdrawal, pubanon warns that an earlier attempt may have deleted
+release pages. Discarding leaves those pages deleted and their tags on GitHub until you publish a
+withdrawal. Use the displayed `pubanon prepare --withdraw-after` command and
+[keep the intended source and version](#when-a-snapshot-must-be-prepared-again) to finish the same
+withdrawal.
 
 Later inspection can recreate removed review copies from retained snapshots.
 
@@ -311,9 +364,13 @@ Later inspection can recreate removed review copies from retained snapshots.
 
 To remove a project's local pubanon data entirely, run `pubanon forget`. It previews the
 registration, configuration file, and data paths, then asks for confirmation; `--yes` skips the
-question. This removes snapshots, review copies, publication records, staging tracking, rewrite
-state, init drafts, and the local published-history store. The same empty `project.lock` file and
-its directory remain to exclude concurrent operations safely.
+question. This removes snapshots, review copies, publication and withdrawal records, staging
+tracking, rewrite state, init drafts, and the local published-history store. The same empty
+`project.lock` file and its directory remain to exclude concurrent operations safely.
+
+Use the exact project name, including capitalization. `forget` checks the spelling of the project
+data directory and configuration file when they exist. It refuses a data directory that is itself a
+symlink or junction. Linked parent directories are supported.
 
 `forget` never contacts GitHub and keeps the source repository, including `pubanon/` tags and
 `refs/pubanon/publications/*` bookmarks. Its preview identifies the final and staging repositories
@@ -338,24 +395,25 @@ publication route.
 Declining keeps the repository and its tracking, and `--yes` skips only the confirmation. If GitHub
 reports the repository as missing or inaccessible, pubanon does not take that as proof that it is
 gone and deletes nothing. After deleting, pubanon confirms that the repository is gone before
-clearing tracking. GitHub may still keep its data for a while.
+clearing tracking. If it confirms deletion but cannot remove local tracking, fix local file access
+and run `pubanon stage forget`. GitHub may still keep the repository data for a while.
 
 ## When a snapshot must be prepared again
 
 A retained snapshot stays bound to the source commit, publication policy, publication identity,
 destination, expected visibility, required checks, `ci_workflow`, the expected GitHub account, and
-pubanon's built-in safety rules used to prepare it. Changing one of those facts invalidates it.
-pubanon refuses publication and tells you to run:
-
-```sh
-pubanon discard
-pubanon prepare
-```
+pubanon's built-in safety rules used to prepare it. Changing one of those facts invalidates it. If
+pubanon asks you to prepare the snapshot again, use the reported `pubanon discard` and
+`pubanon prepare` commands. To reconstruct the preparation command for a withdrawal, keep
+`--withdraw-after` with the same kept release, the pinned `--source` if available, and the intended
+`--version` if tagged.
 
 Changes to the named source branch or tag do not alter the saved snapshot. Interactive publication
 shows a warning, then the normal publication review and confirmation. Publishing uses the saved
 snapshot. `--yes` still refuses a changed source reference. If the pinned commit itself is gone,
-discard and prepare again. pubanon also refuses a damaged or inconsistent snapshot.
+discard and prepare again. For a correction, follow the advice from `pubanon status` to keep the
+same `--replace` selection and any `--version`. pubanon also refuses a damaged or inconsistent
+snapshot.
 
 Publication routes, workflow declarations, staging settings, package-observation settings, and
 repository settings do not replace a retained snapshot. Commands that use them still verify their
@@ -378,6 +436,23 @@ it. If the result is unknown, `publish --resolve` reads GitHub without pushing a
 the local records. If GitHub shows an unexpected mix of old and new refs, resolution reports it for
 you to investigate rather than accepting it.
 
+A [withdrawal](guide.md#withdraw-releases) deletes the release pages and attached files for the
+withdrawn tags before pushing the replacement commit and deleting those tags in one Git update.
+Before confirmation and again before deletion, pubanon checks for active tag or push rulesets,
+including inherited ones, rules that apply to `main`, and classic branch protection. A rule can
+stop the withdrawal even if its pattern or bypass list would let the push through. If pubanon
+reports a rule, turn it off for the withdrawal and rerun `pubanon publish`. If it cannot read the
+rules, fix the reported reason before retrying. Permissions and rules can still change after the
+checks.
+
+If a release listing repeats a page ID during withdrawal, pubanon stops before deleting another
+page or pushing. Check the remaining pages on GitHub and rerun `pubanon publish` for a fresh
+preview.
+
+pubanon refuses to recreate or move a tag recorded as withdrawn for the destination. This applies
+to publication, including replacement, and `repo restore --to remote`. `release create` and
+`release edit` also refuse a withdrawn tag, even if it reappears on GitHub.
+
 Package versions cannot be replaced either: if a published package needs different files, publish a
 new version. Replacing Git refs does not remove what GitHub retains, such as commits, activity,
 Actions logs, and artifacts, or superseded history in existing clones and caches. A GitHub release
@@ -399,9 +474,12 @@ declared and retained publication state. `repo restore --to local` first verifie
 rebuilds the local published-history copy without changing the host.
 
 `audit` applies your current rules to the saved published history; `--remote` first checks that
-history against GitHub. With `--remote`, audit then checks Actions run details, runners, and job
-logs as reveal does, and names what it cannot check. Matches of your private terms are reported as
-historical exposure, and matches of hygiene terms as policy differences.
+history against GitHub. With `--remote`, audit then checks Actions run details, job names, runners,
+and job logs as reveal does, and names what it cannot check. Matches of your private terms are
+reported as historical exposure, and matches of hygiene terms as policy differences.
+
+If tags remain but the local `main` branch is missing, `audit` checks their names and reports the
+missing history. It cannot check the contents of that history until you restore it.
 
 Each finding names the rule and its entry number and, where relevant, the commit that contains it.
 Text findings show where the match is, such as a file and line number, with the surrounding text;
@@ -412,7 +490,8 @@ category; `pubanon audit` lists every finding. Acknowledging an exposure neither
 content nor relaxes the checks on new snapshots; declining leaves the previous acknowledgment
 unchanged.
 
-If `ci_workflow` or `required_checks` is configured, wait for CI on this release:
+After a tagged publication, use the version in the suggested watch command. If `ci_workflow` or
+`required_checks` is configured, wait for CI on this release:
 
 ```sh
 pubanon repo watch --version 0.1.0
@@ -426,9 +505,11 @@ pubanon package watch --version 0.1.0
 
 `repo watch` waits for the configured checks on the selected published commit. `package watch`
 first waits for the release checks on the tagged commit, then checks the package index and lists
-the published files; it needs [package observation](guide.md#package-observation) configured. Both
-watches show what they are waiting for and report progress at least every 30 seconds. Both are safe
-to interrupt and rerun with the same selection.
+the published files. It needs [package observation](guide.md#package-observation) configured.
+
+Both watches show what they are waiting for. After 30 seconds of waiting, the next pending result
+triggers an elapsed-time update. The same rule applies after each update. A slow request can delay
+the message. You can interrupt either watch and rerun it with the same selection.
 
 ### Before making a repository public
 
@@ -442,24 +523,26 @@ checks:
   commit must pass, including required checks, as with `repo watch`.
 - Every release page's tag, title, and notes, including drafts, against current sensitive terms.
   Any match stops reveal. A draft can become public later without passing reveal.
-- Every Actions run's details, every job's runner, and every job log. This requires GitHub CLI
-  2.97.0 or newer. Reveal stops while any run is still running.
+- Actions run details, job names (including skipped jobs), runner details, and job logs. This
+  requires GitHub CLI 2.97.0 or newer. Reveal stops while any run is still running.
 
 Actions matches are grouped by run. For matching logs, choose delete, keep, or cancel. Deletion
-asks again, cannot be undone, and keeps the runs and their results. It cannot remove matches in run
-or runner details; delete those runs on GitHub, then rerun reveal. If the repository is already
-public, deleting logs stops GitHub serving them but cannot undo earlier exposure.
+asks again, cannot be undone, and keeps the runs and their results. To remove matches in run
+details, job names, or runner details, delete those runs on GitHub and rerun reveal. If the
+repository is already public, deleting logs stops GitHub serving them but cannot undo earlier
+exposure.
 
 Reveal saves the run and artifact list privately, then names what it cannot check: artifact
 contents, Actions caches, job summaries, annotations, and earlier pushes on the Activity page. It
 provides links for you to review them. Avoid starting workflows during reveal: its Actions check
 uses several requests, and a run starting after the last read is not checked.
 
-After changing visibility, reveal verifies visibility, branches, tags, and settings again. See
-[visibility recovery](#visibility-changes) if it cannot verify the result. When it first records
-the repository as public, including one GitHub already shows as public, it may offer to enable or
-apply [immutable releases](guide.md#immutable-releases) if release pages are enabled or pages
-already exist and the setting or eligible pages need action.
+After you confirm, reveal rechecks branches, tags, settings, and release pages before making the
+repository public. After changing visibility, it verifies visibility, branches, tags, and settings
+again. See [visibility recovery](#visibility-changes) if it cannot verify the result. When it first
+records the repository as public, including one GitHub already shows as public, it may offer to
+enable or apply [immutable releases](guide.md#immutable-releases) if release pages are enabled or
+pages already exist and the setting or eligible pages need action.
 
 When both the project declaration and host are already public, repeated reveal checks only current
 visibility, published refs, and repository settings. Run `pubanon audit --remote` to apply current
@@ -485,13 +568,26 @@ history structure and identity, but cannot prove that pubanon originally created
 ## Repairing the local history copy
 
 A mismatch alone does not establish which history is correct. If the local history is correct,
-review `pubanon repo restore --to remote` to catch GitHub up. If GitHub history is correct and the
-local copy is missing or damaged, rebuild it from GitHub. For outside changes, first review
-[host-mismatch recovery](#if-the-host-changed-outside-pubanon):
+review `pubanon repo restore --to remote` to catch GitHub up. For outside changes, first review
+[host-mismatch recovery](#if-the-host-changed-outside-pubanon).
+
+If GitHub history is correct and the local copy is missing or damaged, rebuild it from GitHub. A
+retained snapshot blocks this repair. Resolve any unknown push outcome first with
+`pubanon publish --resolve`.
+
+**Before discarding a snapshot**, record the source commit, version, message and any `--replace` or
+`--withdraw-after` selection. Copy any conflict edits in `tree/` and `resolutions.toml` outside the
+conflict directory. `pubanon discard` removes the snapshot record, review copies, replay progress
+and conflict directory without asking for confirmation.
+
+Once no snapshot remains, rebuild the local copy.
 
 ```sh
 pubanon repo restore --to local
 ```
+
+To [prepare again](#when-a-snapshot-must-be-prepared-again) after repair, use the choices you
+saved. A plain `pubanon prepare` uses the current `HEAD`.
 
 `Local` means saved publication history, not the source checkout. Repair uses the verified host
 history as the source for the local copy. It fetches the main branch and all tags into temporary
@@ -532,6 +628,10 @@ git bundle create /path/to/backup.bundle --all
 An offline copy made with `git clone --mirror` to a local or removable path is also acceptable. The
 mirror's own `origin` entry points at the source; that is fine because the mirror is not the
 repository pubanon reads.
+
+Back up `withdrawals.toml` separately with the project's private data. It records which commits and
+tags were withdrawn from each destination, so pubanon can continue to refuse those versions. A
+source bundle and the current GitHub refs cannot reconstruct the record.
 
 Restore every branch, tag, and pubanon source bookmark without configuring a remote. Replace
 `ORIGINAL_SOURCE_BRANCH` with the branch used by the private source; pubanon's publication branch
@@ -643,12 +743,12 @@ unchanged, but on Linux and macOS it may restore owner-only file permissions. Us
 
 ## Registry and draft recovery
 
-The project registry records each canonical source path and its project name in JSON. If pubanon
-reports an invalid registry, inspect the file path in the error. Restore a known backup of that
-file, or reconstruct the current JSON mapping from the known `source_path` and `name` in each saved
-project configuration. Keep the damaged file until you have confirmed the replacement. Commands
-that accept `--project NAME` can select an existing project explicitly while the registry is being
-repaired. pubanon does not silently reset a damaged registry.
+The project registry maps each absolute, canonical source path to its project name in JSON. If
+pubanon reports an invalid registry, inspect the file path in the error. Restore a known backup of
+that file, or reconstruct the current JSON mapping from the known `source_path` and `name` in each
+saved project configuration. Keep the damaged file until you have confirmed the replacement.
+Commands that accept `--project NAME` can select an existing project explicitly while the registry
+is being repaired. pubanon does not silently reset a damaged registry.
 
 If saving the registry or an `init` draft fails, the previous file is normally left intact. If the
 error says the new file may have been saved, inspect the file before retrying.
@@ -659,13 +759,21 @@ For menus and yes/no questions, press the bracketed letter; no Enter is needed. 
 type your answer and press Enter. Menu letters are case-insensitive. An answer pubanon does not
 recognize is explained and asked again; a typo never ends a command or discards earlier answers. A
 blank answer takes the default shown in brackets; questions without a default are asked again.
-Questions that publish, change visibility, or acknowledge exposure have no default.
+Ordinary publication, visibility changes and exposure acknowledgments require an explicit answer.
+For a withdrawal, the publication question defaults to **no**.
 
-Declining a confirmation reports `Canceled. Nothing was ...` and returns status 130. Choosing quit
-or cancel at a menu and pressing Ctrl-C before a change starts also report `Canceled.` with status
-130, without a traceback. Cancellation reports what was kept and how to retry when useful: setup
-writes nothing until you save, and completed GitHub authentication stays in effect. End of input is
-an error with status 1 and asks you to rerun in an interactive terminal.
+If you decline a confirmation, choose quit or cancel at a menu, or press Ctrl-C before a change
+starts, pubanon reports `Canceled.` and exits with status 130 without a traceback. On end of input,
+pubanon normally asks you to rerun in an interactive terminal and exits with status 1.
+
+After reveal, pubanon may offer to enable [immutable releases](guide.md#immutable-releases). The
+command succeeds if you decline or input ends at this question. End of input also gives a warning.
+Ctrl-C still cancels the command. In all three cases the repository stays public.
+
+`setup` writes nothing until you save, and completed GitHub authentication stays in effect.
+Quitting file selection leaves the project configuration unchanged and keeps any saved preview
+lists. If you accept a selection in `prepare` and then decline new paths, pubanon keeps the saved
+file choices and path reports without creating a snapshot.
 
 An interruption during or after a change may leave an unknown or partial outcome. pubanon reports
 what it knows and how to recover instead of claiming that nothing changed. In particular, if a
@@ -677,8 +785,9 @@ characters and backslashes so that output cannot alter your terminal.
 
 ## Unattended releases
 
-Review and acknowledge any new paths before unattended publication. For a staged project with
-configured checks:
+A [withdrawal](guide.md#withdraw-releases) requires an interactive terminal for publication. Review
+and acknowledge any new paths before unattended publication. For a staged project with configured
+checks:
 
 ```sh
 pubanon prepare
@@ -701,36 +810,53 @@ there is no committed package version to infer; see [version tags](guide.md#vers
 
 `--yes` confirms only the changes selected by the command. It cannot supply identity or sensitive
 terms, accept a changed source branch or tag, acknowledge new paths, approve first-use staging
-creation, accept sensitive terms in published history at reveal, or make the repository public. If
-a command needs one of these decisions, it stops and tells you which interactive step to run.
+creation, approve a withdrawal, accept sensitive terms in published history at reveal, or make the
+repository public. If a command needs one of these decisions, it stops and tells you which
+interactive step to run.
 
 ## What commands change
 
 These entries list changes to GitHub and the optional login session. Commands preview their target
-and proposed changes before asking for approval.
+and proposed changes before asking for approval. After you confirm `pubanon publish` or
+`pubanon repo restore --to remote`, pubanon checks the destination again before the first change.
+It stops if the owner, repository name, or visibility no longer matches your configuration.
 
 ### Setup and publication
 
 - **`pubanon setup` (selected login only)**: Starts the GitHub CLI browser login you select; `gh`
   may store credentials and select HTTPS. No repository creation, push, visibility change, or
   `gh auth setup-git`.
+
 - **`pubanon repo create`**: Creates the configured empty repository with its saved visibility, or
   checks an existing empty repository without changing it. No push or visibility change.
-- **`pubanon publish`**: Atomically publishes the snapshot; an explicit replacement rewrites `main`
-  and its planned tags. Updates the repository description first if it differs from the saved one.
-  Creates a release page for a tagged version after publication when release pages are on or
-  `--release-page` is given; with `draft = true` the page is a draft. No repository creation,
-  visibility change, staging, or package upload.
+
+- **`pubanon publish`**: Atomically publishes the snapshot. A replacement rewrites `main` and its
+  planned tags. Updates the repository description first if it differs from the saved one. A
+  [withdrawal](guide.md#withdraw-releases) permanently deletes the selected release pages and their
+  attached files before the push. No repository creation, visibility change, staging, or package
+  upload.
+
+  With pages enabled or `--release-page` or `--release-notes-file FILE` selected, pubanon creates a
+  missing page after publication, as a draft if `draft = true`. For a
+  [correction](guide.md#review-and-publish-the-correction), the same options also allow updates to
+  differing notes on an existing page. Only the tag named by the snapshot or, if none is named, the
+  sole version tag on the corrected commit qualifies. Pages for replayed releases stay unchanged.
+  `--no-release-page` skips creation and notes updates. It does not prevent withdrawal deletions.
+
 - **`pubanon release create TAG`**: Creates a GitHub release page, a draft with `draft = true`, for
   a verified published tag after confirmation. No snapshot push, tag creation, or package upload.
+
 - **`pubanon release edit TAG`**: Changes the selected page's title or notes after confirmation;
   `--refresh-notes` renders the notes from the changelog at the tag. Keeps the tag, status, assets,
   and other page settings.
+
 - **`pubanon repo restore --to remote`**: Pushes retained published history to an empty or
   exact-prefix repository. No new snapshot, imported foreign history, or tag movement.
-- **`pubanon run NAME [--version VERSION]`**: Performs the GitHub changes named by the workflow
-  stages. A `publish` stage creates a release page under the same rule. No undeclared or later
-  stage; `--yes` cannot add one.
+
+- **`pubanon run NAME [--version VERSION]`**: Runs only the declared stages. The same page settings
+  and overrides apply to a `publish` stage.
+  [Resuming a tagged release](#workflows-and-repository-creation) can create a missing page before
+  the remaining stages run. `--yes` cannot add a stage.
 
 ### Visibility and privacy checks
 
@@ -756,17 +882,21 @@ and proposed changes before asking for approval.
 ### Local changes and read-only commands
 
 Apart from the optional GitHub login, `setup`, `init`, `prepare`, `inspect`, and
-`repo restore --to local` change only pubanon's own configuration and data. Before pushing,
-`publish` adds a private bookmark to the source commit, and `publish --resolve` may add one when it
-records an older snapshot. `discard` and `delete` remove the bookmarks and local data they own. If
-you enable [local source tags](#local-source-tags), publication, `list`, and `show` create or
-refresh `pubanon/` tags. None of these commands change your source branches, HEAD, index, working
-files, or other tags.
+`repo restore --to local` change only pubanon's own configuration and data.
+
+Before asking for confirmation, `publish` adds a private bookmark to the source commit. When
+`publish --resolve` confirms a push, it needs the saved bookmark information to finish the local
+records. It does not create a source bookmark. `discard` and `delete` remove the bookmarks and
+local data they own.
+
+With [local source tags](#local-source-tags) enabled, `publish`, `list`, and `show` can create or
+refresh `pubanon/` tags. So can `publish --resolve` when it confirms a push. None of these commands
+change your source branches, HEAD, index, working files, or other tags.
 
 `doctor`, `status`, `repo verify`, `stage status`, `repo watch`, `package watch`, `release list`,
 `release show`, and `publish --resolve` change nothing outside your machine, although several of
-them read from GitHub or PyPI. `publish --resolve` reports a missing release page and its recovery
-command without creating the page.
+them read from GitHub or PyPI. When release pages are currently enabled, `publish --resolve`
+[reports page status](#finish-a-release-page) after confirming publication, without changing pages.
 
 ## Residual risks
 

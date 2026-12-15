@@ -107,6 +107,10 @@ staging reveals a problem, commit the fix in the source, run `pubanon discard`, 
 again, and push the new candidate. The staging repository is reused for later candidates. See
 [private-first CI](#private-first-ci).
 
+A staging pass does not guarantee that the final repository's CI passes, because GitHub runs public
+repositories on different machines, and the version's tag is public before that CI runs. See
+[Why did public CI fail after staging passed?](#why-did-public-ci-fail-after-staging-passed)
+
 After the first publication, skip `repo create`. Publication leaves your source branches, checkout,
 and files unchanged; optional [local source tags](operations.md#local-source-tags) mark the source
 revision.
@@ -231,12 +235,15 @@ pubanon publish
 ```
 
 The first `stage push` asks before creating the private staging repository, and `--yes` cannot
-approve that. Later pushes update its `main` branch and never send tags. `stage status` reports the
-staged snapshot's current check results without waiting; `stage watch` waits for them. `publish`
-reads the results once for the exact staged commit, and pending or failed checks stop it. Without
-`ci_workflow`, an empty `required_checks` list means you can skip the watch and review staging
-yourself: pubanon still verifies the staged commit but does not report CI success. The final
-repository needs its own checks, because staging results stay in the staging repository.
+approve that. Later pushes update its `main` branch and never send tags. Use `stage status` to see
+current results or `stage watch` to wait. Skip the watch only when you have neither a connected
+workflow nor required checks. In that case, review staging yourself.
+
+`publish` verifies the exact staged commit and stops if its configured checks have not passed. With
+`ci_workflow`, the latest requested run must succeed even if you named no required jobs. For
+ordinary releases and corrections, pubanon checks staging before confirmation and rechecks
+connected CI after approval. For a withdrawal, it checks staging only after approval, before
+deleting any pages. The final repository runs its own checks.
 
 ### Request CI from stage push
 
@@ -272,9 +279,8 @@ starter workflow's `hosted-validation` job runs only for hosted runs and passes 
 test job passed. Requiring it makes publication wait for a hosted pass; leave it out if a passing
 quick run should be enough.
 
-`stage status`, `stage watch`, and `publish` use the requested runs for the staged commit. pubanon
-publishes only when the most recent requested run for that exact commit passed the required jobs. A
-newer run replaces an older pass as evidence. For example, a quick local run after a hosted pass
+`stage status`, `stage watch`, and `publish` use the latest requested run for the staged commit.
+Both the run and each required job must pass. For example, a quick local run after a hosted pass
 blocks publication if `hosted-validation` is required, because the quick run skips that job.
 Request `pubanon stage push --hosted` again and wait for it to pass. `repo watch` applies the same
 latest-run rule to push CI in the final repository.
@@ -308,6 +314,32 @@ to the staging repository and give each a label. Then set the staging repository
 routes only requested runs in a private repository to self-hosted runners. Push runs, `--hosted`
 runs, and all runs in a public repository use GitHub-hosted runners.
 
+### Why did public CI fail after staging passed?
+
+GitHub runs a private repository's jobs and a public repository's jobs on different hosted
+machines, with different core counts, memory, and processors. A public repository's macOS machine
+can have less memory than the one your staging repository used, and its Linux machine can have
+more. A test that depends on memory, cores, or timing can therefore pass in staging and fail in the
+final repository, after the version's tag is already public. GitHub's
+[GitHub-hosted runners reference](https://docs.github.com/en/actions/reference/runners/github-hosted-runners)
+lists the machines for public and private repositories, but the machines a private repository
+receives can differ from that list.
+
+To catch such a failure before publishing:
+
+- Run your tests on a machine no larger than the smallest public machine you test on, such as a
+  virtual machine limited to the public macOS machine's cores and memory.
+- Have each CI test job print its machine's cores, memory, and processor, and read that report in
+  the staging run to see what the tests ran on.
+
+After `pubanon publish`, nothing waits for you. With the
+[starter release workflows](#publish-pages-after-the-package-upload), a passing push run in the
+final repository uploads the package and publishes the draft page right away; a failing run starts
+no release and leaves the draft unpublished. To check the final repository's results before the
+upload, [require upload approval](#require-upload-approval). To fix a failure without changing the
+version while the page is still a draft, commit the fix and replace the publication, as described
+in [Retry a release workflow](#retry-a-release-workflow).
+
 ## GitHub release pages
 
 A release page announces a published version on GitHub. Release pages are off unless you turn them
@@ -336,11 +368,16 @@ pubanon publish --no-release-page
 pubanon publish --release-notes-file notes.md
 ```
 
-The first creates a page for this publication even when release pages are off. The second publishes
-without a page. The third uses your own notes for this publication, sent exactly as written, and
-also creates a page when release pages are off. All three work with `pubanon run NAME` when the
-workflow includes `publish`. When a tagged publication finishes without a page, pubanon prints the
-`release create` command that adds one.
+The first creates a page for this publication even when release pages are off. The second skips
+page creation and notes updates. pubanon still checks for immutable releases when required and
+deletes pages for withdrawn tags. The third uses your own notes for this publication, sent exactly
+as written, and also creates a page when release pages are off. All three work with
+`pubanon run NAME` when the workflow includes `publish`.
+
+If the page lookup fails, you can skip page changes and publish the code. Keep the recovery
+commands if you supplied a notes file. After publication, use `release create` for a missing page
+or `release edit` to update notes on an existing page. When you skip page changes for a correction,
+pubanon shows both commands without looking up the page.
 
 ### Add or fix a page later
 
@@ -351,21 +388,27 @@ pubanon release edit v0.2.0 --title "Version 0.2.0" --notes-file revised-notes.m
 pubanon release edit v0.2.0 --refresh-notes
 ```
 
-`release create` uses your configured title and notes unless you pass `--title` or `--notes-file`,
-and it works even when `enabled = false`. With `draft = true`, it creates a draft. If a matching
-page already exists, it reports the page and changes nothing. If a different page exists, it shows
-the differences and points to `release show` and `release edit`. `edit` changes only what you pass;
-an empty notes file clears the notes. `--refresh-notes` replaces the notes with the ones pubanon
-would create now, from the changelog at that tag; it cannot be combined with `--notes-file`.
-`pubanon release list` shows up to 30 pages; `--limit` changes the count.
+`release create` uses your configured title and notes unless you pass `--title` or `--notes-file`.
+It works even when `enabled = false`. With `draft = true`, it creates a draft. If a matching page
+already exists, it reports the page and changes nothing. If the page differs, review it with
+`release show`. Use `release edit` for the title or notes and GitHub for draft or prerelease
+status.
+
+Give `--title` a single nonempty line. If the title starts with a hyphen, use `--title=-Example`.
+`release edit` changes only what you pass. An empty notes file clears the notes. `--refresh-notes`
+replaces the notes with the ones pubanon would create now from the changelog at that tag. It cannot
+be combined with `--notes-file`.
+
+`pubanon release list` shows up to 30 pages. Use `--limit` to change the count.
 
 ### Publish pages after the package upload
 
 With `draft = true`, every page pubanon creates is a draft: in `publish`, in a `run` publish stage,
 with `--release-page`, and in `release create`. Only people with write access to the repository can
 see a draft. Your release workflow publishes it after uploading the package, so the page and the
-package appear together. pubanon never publishes or deletes a page, and `release edit` keeps a
-page's status. Its results mark a page that is still a draft with `(draft)`.
+package appear together. pubanon never publishes a draft. It deletes a page, including a draft,
+only when you [withdraw its release](#withdraw-releases). `release edit` keeps the page status and
+marks a draft with `(draft)` in its results.
 
 The starter workflows [release-start.yml](examples/release-start.yml) and
 [release.yml](examples/release.yml) do this for a Python package on PyPI. Copy both to
@@ -380,6 +423,10 @@ on the tagged commit, where `pubanon package watch` looks for them.
 
 #### Retry a release workflow
 
+Before uploading to PyPI and again before publishing the draft, the workflow checks that the tag
+still points to the commit it verified. If the tag moved or disappeared, the run stops. Check the
+tag and the version on PyPI before retrying. A failed second check leaves the upload in place.
+
 Running the release workflow again for the same version is safe: files already on PyPI are skipped,
 and a waiting draft is published. To publish a tagged commit by hand, run the release workflow from
 the Actions tab on its tag. If a release run fails, rerun that run rather than starting a new one:
@@ -391,9 +438,10 @@ the workflow file of the tagged commit. If the run failed before the upload, the
 draft, so the tag can still move. Commit the fix in your source without changing the version,
 replace the latest publication with `pubanon prepare --replace`, and follow `pubanon inspect` to
 publish as usual. CI runs on the corrected commit and starts the release workflow on the moved tag.
-If only the page step failed, the package is already uploaded; publish the draft on GitHub instead.
-This depends on draft pages: with immutable releases on, a published page locks its tag, so without
-drafts you would publish a new version instead.
+If only the page step failed, the package is already uploaded. Check that the tag still points to
+the uploaded commit before publishing the draft on GitHub. This depends on draft pages: with
+immutable releases on, a published page locks its tag, so without drafts you would publish a new
+version instead.
 
 #### Require upload approval
 
@@ -534,8 +582,9 @@ completed publication has its page, without creating one. If you are unsure whet
 
 GitHub's immutable releases setting keeps each published release's tag and attached files fixed and
 signs a record of the release, which `gh release verify` checks. Titles and notes stay editable.
-pubanon cannot replace published history that moves the tag of an immutable release. A deleted
-release's version can never be used again, even in a recreated repository.
+pubanon cannot replace published history that moves the tag of an immutable release. To remove
+later releases, including immutable ones, see [Withdraw releases](#withdraw-releases). A deleted
+immutable release's version can never be used again, even in a recreated repository.
 
 When `repo reveal` first records the final repository as public, whether reveal made it public or
 GitHub already did, pubanon considers immutable releases if release pages are enabled or the
@@ -574,9 +623,11 @@ PATCH commands above for listed pages with titles, or give an untitled page a ti
   history and points to the same commit on GitHub.
 - Backfilling an older version never makes it GitHub's latest release when a higher version already
   has a published, non-prerelease page. Otherwise GitHub chooses the latest release.
-- A replacement that moves several version tags gets no automatic page. pubanon prints a
-  `release create` command for each tag, and `--release-page` and `--release-notes-file` need a
-  single version tag.
+- For a [correction](#review-and-publish-the-correction), pubanon uses the version tag named by the
+  prepared snapshot or, if it names none, the sole `vX.Y.Z` tag on the corrected commit. Tags on
+  replayed commits do not count. With several eligible tags, pubanon prints a `release create`
+  command for each and changes no page automatically. `--release-page` and `--release-notes-file`
+  require one unambiguous version.
 - `--release-page`, `--no-release-page`, and `--release-notes-file` cannot be combined with each
   other, do not change your configuration, and do not work with `publish --resolve`. A relative
   notes path starts at the working directory, and `-` does not mean standard input. A rendered
@@ -597,9 +648,17 @@ stages = ["prepare", "inspect", "stage push", "stage watch"]
 stages = ["publish", "repo watch"]
 ```
 
-A workflow uses each stage at most once, in this order: `prepare`, `inspect`, `stage push`,
-`stage watch`, `publish`, `repo watch`, `repo reveal`, and `package watch`. The names `stage` and
-`ship` are your choice, and you can define several workflows.
+You can define several workflows and choose their names. Include only the stages you want, each at
+most once, in this order.
+
+1. `prepare`
+2. `inspect`
+3. `stage push`
+4. `stage watch`
+5. `publish`
+6. `repo watch`
+7. `repo reveal`
+8. `package watch`
 
 First, prepare the candidate, send it to staging, and wait for CI. Preparation reads the version
 from your committed `pyproject.toml` when there is one:
@@ -623,16 +682,17 @@ snapshot or an explicit `--version`: after publication, `pubanon run ship --vers
 create a missing page and resume the remaining checks for that release when release pages are on or
 the rerun passes `--release-page` or `--release-notes-file`.
 
-`run` first prints its stages and every change it could make on GitHub, including a release page
-when its `publish` stage may create one. Creating the staging repository, pushing to it,
-publishing, and revealing each keep their own approval. Before publication, the preview shows the
-full commit IDs, author and committer, message, file summary, destination, visibility, and refs.
-Declining keeps the snapshot and its review copy; run `pubanon inspect` to review it by hand, then
-follow its next step.
+`run` lists the stages and summarizes planned GitHub changes. Review each stage as it runs. For
+example, `stage push` can request a CI run that the opening summary omits. Creating the staging
+repository, pushing to it, publishing, and revealing each require separate approval. Use
+`--verbose` to see full commit IDs, author, committer, message, and file summary before
+publication.
 
-With `--yes`, stages continue after their previews without asking, and the inspection stage does
-not pause for you to review files. For a hands-on review, end the workflow at `inspect` or run the
-commands separately. `--yes` confirms only the declared stages. It cannot answer policy or new-path
+The `inspect` stage never pauses for file review. To review files before the next stage, end the
+workflow at `inspect` or run the commands separately. Declining publication keeps the snapshot and
+its review copy.
+
+`--yes` skips ordinary confirmations for the declared stages. It cannot answer policy or new-path
 decisions, accept a changed source branch or tag, approve creating the staging repository,
 acknowledge a historical exposure, accept sensitive terms in published history at reveal, or make
 the repository public.
@@ -648,9 +708,19 @@ explicitly. Configure `required_checks` to use `pubanon repo watch`. A
 
 ## Package observation
 
-Use package observation when your release workflow uploads to PyPI and you want to confirm that the
-files arrived. pubanon only observes; it never uploads packages. Add this table to your
-[project configuration](#edit-an-existing-project):
+Use package observation to confirm that your release workflow uploaded the files to PyPI. pubanon
+checks the upload and never uploads packages itself.
+
+For a **private first release**, you can wait until after `pubanon repo reveal` to add the
+`[package]` table. The [starter workflows](#publish-pages-after-the-package-upload) start Release
+automatically only in public repositories.
+
+If you configure package observation before reveal, the release checks must pass and the files must
+be on PyPI before pubanon will make the repository public. Once CI passes, run **Release** manually
+on the version tag from the Actions tab. This publishes the package to PyPI while the repository is
+still private.
+
+Configure observation in the [project file](#edit-an-existing-project).
 
 ```toml
 [package]
@@ -682,8 +752,9 @@ line, and the default publication route for new projects. The built-in route is 
 it before saving. If authentication cannot be verified, choose retry, login, or cancel. Login hands
 the terminal and browser authorization to `gh`.
 
-Review the identity, account, and every term, then choose save, edit, or cancel. Editing preserves
-your other answers and lets you replace or remove terms by number. It asks you to confirm
+Review the identity, account, and every term, then choose save, edit, or cancel. The review marks
+terms with leading or trailing whitespace. Those characters count when matching the term. Editing
+preserves your other answers and lets you replace or remove terms by number. It asks you to confirm
 surrounding whitespace in an edited term. Nothing is written until you save.
 
 To change saved answers, use `pubanon setup --edit`. To check readiness without editing, use
@@ -700,7 +771,8 @@ For storage paths and hand-edited configuration, see [Configuration files](#conf
 
 ### Initialize a project
 
-From a private source repository with no Git remote, run:
+Run `init` from a private source repository with no Git remote. It reads the latest commit, so
+commit the files you want to publish first.
 
 ```sh
 pubanon init
@@ -747,15 +819,17 @@ runs on every branch push. pubanon saves it as `ci_workflow`, lists only its job
 runs from `stage push`. When several workflows qualify, none is connected; choose one with
 `pubanon init --edit`. See [Request CI from stage push](#request-ci-from-stage-push).
 
-pubanon flags checks that might not run: those from workflows without a branch-push trigger, with
-branch or path filters, or with a job condition. **all listed** is always offered. It is the
-default when every job was resolved and either a workflow is connected or nothing is flagged;
-otherwise, choose explicitly. A manual release job, for example, usually doesn't belong.
+When pubanon finds check names, you can require **all listed** or select individual checks. It
+flags jobs that might not run because of triggers, filters, or conditions. On initial setup, **all
+listed** is the default when every job was resolved and either a workflow is connected or nothing
+is flagged. A manual release job usually doesn't belong in this list.
 
-Discovery can't evaluate every GitHub expression. Checks from unsupported expressions and reusable
-workflows are marked unresolved, so enter their names yourself: separate names with commas and
-quote a name that contains one, such as `quality, "test (ubuntu-24.04, 3.13)"`. An empty list means
-there are no checks to wait for; on the staged route, review the staging repository yourself.
+If pubanon finds no names, it asks for manual entry. You can also enter names it could not resolve
+in expressions or reusable workflows. Separate names with commas and quote any name that contains
+one, as in `quality, "test (ubuntu-24.04, 3.13)"`.
+
+An empty list removes individual job requirements. A connected workflow still has to pass. To
+review staging yourself without CI, leave the workflow disconnected and the list empty.
 
 #### Choose release pages and source tags
 
@@ -778,8 +852,9 @@ Rerunning `pubanon init --self-publication` enables it for an existing project. 
 
 Each accepted answer is saved in a setup draft. After quitting or pressing Ctrl-C, rerun the
 displayed command and choose Resume. Start over discards the draft; quitting the resume menu keeps
-it. If the source commit changed, initialization keeps your choices and shows the new selection for
-review. The project configuration is written only when you choose Save at the final review.
+it. If the source commit changed or files fall outside your saved selection rules, initialization
+keeps your choices and returns to file selection. The project configuration is written only when
+you choose Save at the final review.
 
 ### Edit an existing project
 
@@ -789,9 +864,13 @@ and required checks, release pages, or source tags, then **save**. Nothing is wr
 save, and saving without changes leaves the file untouched. Changing the expected visibility, the
 CI workflow, or required checks invalidates a prepared snapshot, and pubanon warns when you do.
 
-The **checks** section first shows the connected CI workflow. Keep it, connect a qualifying
-workflow from the selected files, or choose none; then choose the checks for the result. On the
-direct route, pubanon suggests none.
+In the **checks** section, keep the connected workflow, connect a qualifying workflow from the
+selected files, or choose **none**. The default is **keep** even after switching to the direct
+route. With no connection, pubanon suggests **connect** for a single qualifying workflow on the
+staged route and **none** on the direct route or when several qualify.
+
+If no workflow is connected and none qualifies, you go straight to check names. When entering names
+manually, leave the answer blank to keep the saved names or type `none` to clear them.
 
 To change which files are included, run `pubanon prepare` and choose **Review** at the selection
 prompt. If a snapshot is already prepared, discard it first with `pubanon discard`. After accepting
@@ -813,13 +892,20 @@ enabling the option to mark already published sources. These changes preserve pr
 
 #### Project settings reference
 
-Update the existing fields for the change you want. For example, these are top-level fields, above
-the first table heading such as `[settings]`:
+Edit the top-level fields above the first table heading, such as `[settings]`. This example
+includes the [starter workflow](#request-ci-from-stage-push) and requires a hosted run. Use
+`pubanon stage push --hosted` to request one.
 
 ```toml
-allow = ["src/*", "pyproject.toml", "README.md", "LICENSE"]
+allow = [
+  "src/*",
+  "pyproject.toml",
+  "README.md",
+  "LICENSE",
+  ".github/workflows/ci.yml",
+]
 deny = ["docs/private/*"]
-required_checks = ["quality", "hosted-validation"]
+required_checks = ["hosted-validation"]
 ci_workflow = "ci.yml"
 publication_route = "staged"
 source_tags = false
@@ -864,8 +950,9 @@ description clears the existing description. If the update fails or is interrupt
 uploaded and the prepared snapshot is kept for retry with `pubanon publish`. The description may
 already have changed; it also remains changed if the later code upload fails.
 
-The other repository settings are checked against the final repository before reveal. A new staging
-repository starts with the configured settings, but later edits are not copied to it.
+The other repository settings are checked against the final repository before reveal. Before
+creating a private staging repository, pubanon checks the configured description and default branch
+for sensitive terms and shows the settings for approval. Later edits are not copied to staging.
 
 CI runs separately in the staging and final repositories. Staging receives `main` without tags, so
 tag-only workflows don't run there. Keep deployment and package-upload triggers limited to the
@@ -914,14 +1001,16 @@ github = "example-account"
 
 #### Saving configuration
 
-When pubanon saves a configuration file, it rewrites the whole file, so hand-written comments and
-layout may be lost. The global `config.toml` is saved by guided setup and `setup --edit`, which
-preserves a hand-edited `[commit_message]` table. A project's file is saved when `init` creates the
-project, changes its route, source-tag setting, or self-publication setting, or relocates its
-source; when `init --edit` saves changes; when you accept a revised file selection in `prepare`;
-when you acknowledge a historical exposure during publication; and when `repo reveal` records that
-the repository is public. `doctor` never writes configuration, and neither do setup or `init` when
-nothing changes.
+Rerunning `pubanon setup` on a complete configuration leaves the file contents unchanged. Choosing
+**save** in `setup --edit` rewrites the global `config.toml` even if you kept every answer. It
+preserves supported settings, including a hand-edited `[commit_message]` table. Rewriting any
+configuration file can remove comments and change the layout.
+
+`init` writes the project file when it creates or relocates a project or changes the route, source
+tags, or self-publication setting. Saving unchanged settings in `init --edit` leaves the file
+alone. pubanon also saves the project when you accept a revised file selection in `prepare`,
+acknowledge historical exposure during publication, or record public visibility with `repo reveal`.
+`doctor` never writes configuration.
 
 ### Commit messages
 
@@ -1030,6 +1119,8 @@ For `incomplete` or `unresolved` snapshots, pubanon explains the problem and giv
 command. Opening a review copy does not approve publication.
 
 `pubanon status` shows the current project, its prepared snapshot, and its last published snapshot.
+On the staged route, it also says whether the prepared snapshot is staged. It does not read staging
+CI: when checks are required, it names `stage watch`, which reports them and then names `publish`.
 `pubanon list` shows known snapshots with their versions, states, and publication times; add
 `--verbose` for identifiers and provenance. Published and superseded snapshots stay in `list` while
 their saved history is available. To remove snapshots or review copies, see
@@ -1052,22 +1143,23 @@ tag together, so either both arrive or neither does.
 
 ## Correcting published history
 
-Use replacement when you need to correct an existing publication. Choose the command for your
-situation:
+Use replacement to correct an existing publication or withdrawal to remove later publications and
+publish on top of one you keep.
 
-| What you want                                                | Preparation command                |
-| ------------------------------------------------------------ | ---------------------------------- |
-| Publish for the first time                                   | `pubanon prepare`                  |
-| Publish a new release                                        | `pubanon prepare`                  |
-| Correct the latest publication while keeping earlier history | `pubanon prepare --replace`        |
-| Correct an older release and rebuild subsequent publications | `pubanon prepare --replace v0.1.0` |
-| Start the published history over entirely                    | `pubanon prepare --replace all`    |
+| What you want                                                                  | Preparation command                       |
+| ------------------------------------------------------------------------------ | ----------------------------------------- |
+| Publish for the first time                                                     | `pubanon prepare`                         |
+| Publish a new release                                                          | `pubanon prepare`                         |
+| Correct the latest publication while keeping earlier history                   | `pubanon prepare --replace`               |
+| Correct an older release and rebuild subsequent publications                   | `pubanon prepare --replace v0.1.0`        |
+| Withdraw the releases after a release and publish another version on top of it | `pubanon prepare --withdraw-after v3.2.0` |
+| Start the published history over entirely                                      | `pubanon prepare --replace all`           |
 
 After preparation, run `pubanon inspect` and follow its route-aware next step. A staged project
 must stage the resulting tip and satisfy configured checks before `pubanon publish`; a direct
 project can publish after inspection. Preparation uses your current committed source by default and
-does not change GitHub. The summary explains which history will be replaced. These commands have
-the same meaning for private and public destinations.
+does not change GitHub. The summary explains the planned history changes. These commands have the
+same meaning for private and public destinations.
 
 For a versioned package, commit a new version before preparing an ordinary new release. If its tag
 already exists, plain `prepare` stops and explains how to select a replacement instead.
@@ -1146,16 +1238,19 @@ original path and modes. Edit result files under `tree/`, not `versions/`.
 
 Every actionable file path in the manifest needs an explicit decision:
 
-- Keep the result at that path with `action = "keep"`.
+- Keep the result at that path with `action = "keep"`. A rename must give a different path.
 - Remove the path with `action = "delete"`.
 - Move it by replacing the `action` field with `rename = "new/path"` and putting the intended
   result at `tree/new/path`.
 
 Conflicts can group related paths, including files within a directory conflict. Decide every listed
-file; do not add new manifest paths. Editing a file alone does not resolve an
-`action = "unresolved"` entry. pubanon refuses missing required files, invalid actions, occupied
-rename targets, and remaining conflict markers in checked text entries. It ignores and reports
-edits outside the declared paths. Resolved and replayed results still pass the publication gates.
+file without adding new manifest paths. Editing a file alone does not resolve an
+`action = "unresolved"` entry. pubanon ignores and reports edits outside the declared paths.
+
+pubanon refuses missing required files, invalid actions, and occupied rename targets. In checked
+text files, it refuses lines that start with `<<<<<<<` or `>>>>>>>` and accepts heading underlines
+made of `=` signs. Content checks cover the correction and changes made during replay. Use
+`pubanon audit` to check the existing published history, including unchanged files.
 
 ```sh
 pubanon prepare --continue
@@ -1198,11 +1293,91 @@ so watch the published version next. If the push outcome is unknown, run
 `pubanon publish --resolve`, which checks GitHub without pushing again. `run` refuses a prepared
 replacement, so finish it with the individual commands.
 
+To include a release page, enable pages for the project or pass `--release-page` or
+`--release-notes-file FILE`. Use `--no-release-page` to skip page creation and notes updates. Only
+the [version selected for the correction](#details) is eligible. Pages for replayed releases stay
+unchanged.
+
+When page handling is on, pubanon creates a missing page after publication. For an existing page,
+it updates only notes that differ. The preview shows both versions of the notes, and the same
+confirmation approves the update after the push. The title and status stay unchanged. If the update
+fails, the code stays published and pubanon prints the `release edit` command to finish it.
+
 `list` shows superseded snapshots with state `superseded`. They remain locally inspectable by
 commit prefix while preserved. A derived release's original source revision is an input to replay,
 not an exact private-source copy of its resulting published tree. See the operations guide for
 [source recovery](operations.md#published-history-and-source-recovery) and
 [cleanup](operations.md#cleanup).
+
+### Withdraw releases
+
+Use `--withdraw-after` to keep a release and its ancestors, remove every later publication from
+`main`, and publish one snapshot on top of the kept commit. This removes every tag on the withdrawn
+commits, including aliases. Tags on kept commits stay in place. GitHub release pages on the
+withdrawn tags, including drafts and immutable releases, are permanently deleted with their
+attached files. Uploaded packages stay on PyPI, and old commits may remain in clones, forks, and
+caches.
+
+Choose a version tag in strict `vX.Y.Z` form or an unambiguous published commit prefix on the
+current linear `main` history. To publish after the current tip, use ordinary `pubanon prepare`.
+Commit the source you want to publish, then use the commands below. On the
+[direct route](#direct-publication), skip both staging commands. For
+[private-first CI](#private-first-ci), stage the prepared snapshot and wait for its configured
+checks, skipping `stage watch` if there are none. Run the commands individually. `run` refuses a
+prepared withdrawal, and `publish` requires an interactive terminal without `--yes`.
+
+```sh
+pubanon prepare --withdraw-after v3.2.0
+pubanon inspect
+pubanon stage push
+pubanon stage watch
+pubanon publish
+```
+
+The example keeps `v3.2.0` and assumes the selected source declares version `3.5.0`. Preparation
+uses committed `HEAD` by default. Use `--source REV` to select another revision and `--message MSG`
+to set the commit message. The ordinary [version tag rules](#version-tags) apply, including
+`--version` for projects without a static version. Choose a tag that is neither published nor
+recorded as withdrawn for this destination. An untagged snapshot is also allowed and has no release
+page. `--withdraw-after` cannot be combined with `--replace` or `--continue`.
+
+Preparation, `pubanon status`, and `pubanon inspect` show the kept commit and the publications to
+withdraw, with each commit's tags or `untagged`. Inspection compares the files against the kept
+release. pubanon checks the release pages at `publish`.
+
+The `Withdraw releases and publish v3.5.0` preview shows the repository and its visibility. `Kept`
+and `Withdrawn` identify the affected history, `Commit` shows the snapshot and its only parent, and
+`Updates` shows the change to `main` and any tags to create or delete.
+
+If you withdraw tags, `Pages to delete` lists each tag with its page status and GitHub ID, or
+`no page`. If the new snapshot is tagged, `Release page` shows the page action for that version.
+`--no-release-page` and `--release-notes-file` apply to that version. pubanon keeps an existing
+page as is. If you supply a notes file, the page must match what pubanon would create. Withdrawn
+pages are deleted even when release pages are disabled.
+
+After you confirm, pubanon rechecks the GitHub rules and the approved pages, deletes the pages, and
+verifies they are gone. It then updates `main` and the tags in one atomic push. If pubanon will
+create a page for the published version, it does so after the push is verified and recorded.
+
+Follow the next step `publish` reports. For projects with a CI workflow or required checks, run
+`pubanon repo watch --version 3.5.0` with the published version, or omit `--version` for an
+untagged publication.
+
+If pubanon stops after a deletion, the deleted pages stay deleted. A rules check failure, changed
+page selection, or deletion that fails or cannot be verified stops before the push. Correct the
+reported cause and rerun `pubanon publish` for a fresh preview that skips pages already gone. For
+other failures, follow the [publication recovery steps](operations.md#publication), including
+`pubanon publish --resolve` when the push outcome is unknown.
+
+Finish or discard an in-progress withdrawal using the pubanon version that prepared it. If you
+discard after pages have been deleted, use `--withdraw-after` for the same kept release when
+[preparing the snapshot again](operations.md#when-a-snapshot-must-be-prepared-again). Follow the
+publication steps to finish withdrawing its later tags.
+
+After publication, pubanon refuses to reuse a withdrawn tag on the same repository. If you see
+`a withdrawn version cannot be published again`, choose a different version. While the snapshots
+are kept locally, `pubanon list` marks them `withdrawn` and `pubanon show` by commit prefix labels
+them `Withdrawn snapshot`.
 
 ## Existing destinations and restored history
 
@@ -1307,17 +1482,19 @@ pubanon release create v0.1.0
 ## Sensitive terms in published history
 
 A term you add after publishing can match commits already in the final repository. New snapshots
-cannot contain it, but those earlier commits still do.
+cannot contain it, but those earlier commits still do. Restoring saved history to a public
+repository can expose matches that were private before.
 
 `publish` and `repo restore --to remote` summarize the matches and ask you to acknowledge them
 once; later runs for a private repository remind you in one line. `pubanon audit` lists every
 finding and shows its first match in context; additional occurrences may exist. `repo reveal` lists
 the findings again and asks before making them public. `--yes` answers none of these questions.
 
-The same terms can appear in Actions logs. `pubanon audit --remote` checks the details of every
-workflow run, the runner of every job, and every job log, lists matches by run, and offers to
-delete the logs of matching runs. Deleting asks again and cannot be undone. When the repository is
-already public, deleting stops GitHub from serving the logs, but copies made meanwhile remain.
+The same terms can appear in Actions. `pubanon audit --remote` checks run details, job names,
+runners, and job logs. It lists matches by run. For a match in a log, you can delete all the logs
+of that run. Deleting asks again and cannot be undone. Run details, job names, and runner details
+remain visible. When the repository is already public, deleting stops GitHub from serving the logs,
+but copies made meanwhile remain.
 
 | Situation                               | Choice                                            | Cost                                                             |
 | --------------------------------------- | ------------------------------------------------- | ---------------------------------------------------------------- |

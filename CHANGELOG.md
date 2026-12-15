@@ -1,5 +1,35 @@
 # Changelog
 
+## 0.8.0 (2026-12-15)
+
+### Breaking changes
+
+- Spell long options in full. Abbreviations such as `--verb` for `--verbose` are no longer
+  accepted.
+
+### Added
+
+- `prepare --withdraw-after REF` prepares a snapshot on top of the release `REF`. `publish` then
+  withdraws every later release and deletes its release page. A withdrawn version cannot be
+  published again. See "Withdraw releases" in the guide.
+
+### Changed
+
+- When release pages are on and `publish` replaces a version, it also updates the notes of its
+  release page. `--no-release-page` leaves the page unchanged.
+
+### Fixed
+
+- `stage push` no longer fails with "CI started, but its run could not be verified" when the new
+  run is slow to appear.
+- Once a snapshot is staged, `status` names the correct next step instead of `pubanon inspect`.
+- The `publish` preview counts the files changed since the last release instead of every file in
+  the snapshot.
+
+### Security
+
+- `repo reveal` and `audit --remote` also check Actions job names for sensitive terms.
+
 ## 0.7.1 (2026-11-07)
 
 ### Changed

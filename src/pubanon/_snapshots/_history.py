@@ -13,10 +13,17 @@ from pubanon._changelog import version_from_tag
 from pubanon._config import Paths, ProjectConfig
 from pubanon._errors import OperationCanceled, PubanonError
 from pubanon._run import OID_HEX, git_failure_fact, run_git
-from pubanon._snapshots import _candidate, _inspection, _records, _source, _store, _verification
+from pubanon._snapshots import (
+    _candidate,
+    _inspection,
+    _records,
+    _source,
+    _store,
+    _verification,
+    _withdrawals,
+)
 from pubanon._snapshots._records import CandidateRecord, PublicationRecord
-from pubanon._terminal import escape, path_text, project_command, shell_command
-from pubanon._terminal import field as display_field
+from pubanon._terminal import display_path, escape, path_text, project_command, shell_command
 
 _OID_PREFIX = re.compile(r'[0-9a-fA-F]+')
 _PUBLICATION_REPAIR = (
@@ -36,6 +43,7 @@ class PublicationEntry:
         record: Private confirmation and source provenance, when retained.
         replaced: Whether a local published main exists and the commit is
             absent from its ancestry.
+        withdrawn_by: Commit that withdrew this publication, if recorded.
     """
 
     commit: str
@@ -43,6 +51,7 @@ class PublicationEntry:
     commit_time: datetime | None
     record: PublicationRecord | None
     replaced: bool = False
+    withdrawn_by: str | None = None
 
 
 def _archive_publication(paths: Paths, project: str, commit: str) -> None:
@@ -178,8 +187,8 @@ def _ordered_entries(
 
 def _parse_worktree_registration(block: bytes) -> tuple[Path, str | None, bool]:
     """Decode one NUL-separated porcelain registration."""
-    location: Path | None = None
-    head: str | None = None
+    location = None
+    head = None
     detached = False
     for field in block.strip(b'\0').split(b'\0'):
         if field.startswith(b'worktree '):
@@ -278,7 +287,7 @@ def _retained_dependencies(paths: Paths, project: str) -> tuple[set[str], set[st
     bookmarks: set[str] = set()
     active = _records.load_candidate(paths, project)
     progress = _records.load_rewrite(paths, project)
-    replayed: tuple[_records.ReplayEntry, ...] = ()
+    replayed = ()
     if active is not None:
         commits.add(active.commit)
         if active.source_bookmark is not None:
@@ -297,7 +306,7 @@ def _retained_dependencies(paths: Paths, project: str) -> tuple[set[str], set[st
                 )
             elif active.replace_scope == 'one' and active.tip is None and progress is None:
                 commits.update(
-                    _candidate.replacement_descendants(
+                    _store.replacement_descendants(
                         _store.candidate_store_path(paths, project),
                         active.replaces,
                         active.prestate_main,
@@ -346,7 +355,7 @@ def _worktree_guidance(
     recovery: _source.SourceRecovery,
     source_commit: str,
 ) -> tuple[str, ...]:
-    """Describe a verified source's worktree occupancy and runnable commands."""
+    """Describe worktrees and available commands for a verified source."""
     source = recovery.source_path
     if source is None:
         return ()
@@ -409,8 +418,12 @@ def _worktree_guidance(
 
 def delete_guidance(
     paths: Paths, project: ProjectConfig, entry: PublicationEntry
-) -> tuple[str, ...]:
+) -> tuple[tuple[str, str], ...]:
     """Preflight cleanup under the project lock and describe its exact scope.
+
+    Returns:
+        Ordered label and value pairs for the terminal preview, with the
+        abbreviated snapshot ID first and the version description second.
 
     Raises:
         PubanonError: Retained recovery dependencies or conflicting ownership
@@ -418,10 +431,8 @@ def delete_guidance(
     """
     _delete_preflight(paths, project, entry)
     return (
-        display_field('Snapshot', entry.commit[:12]),
-        display_field('Version', escape(', '.join(entry.tags) or 'untagged')),
-        'Delete this local snapshot entry, review copy, and source recovery information.',
-        'GitHub and source working directories are unchanged.',
+        ('Snapshot', entry.commit[:12]),
+        ('Version', escape(', '.join(entry.tags) or 'untagged')),
     )
 
 
@@ -430,15 +441,16 @@ def delete_publication(paths: Paths, project: ProjectConfig, entry: PublicationE
 
     The caller obtains confirmation after `delete_guidance`. Ownership is
     checked again here and at each ref deletion. Recorded publications retain
-    their recovery record until last; recordless entries save the deletion
-    before releasing their archive. A partial failure reports the retry
-    command.
+    their recovery record until last. Recordless entries save the deletion
+    before releasing their archive. Cleanup errors include recovery advice.
 
     Raises:
         PubanonError: Ownership checks fail or local cleanup is incomplete.
             Cleanup failures report completed work and remaining recovery.
-        OperationCanceled: Cleanup is interrupted; the error reports completed
+        OperationCanceled: Cleanup was interrupted. The error reports completed
             work and remaining recovery.
+        KeyboardInterrupt: Writing the relocated source locator was interrupted
+            before replacement and before cleanup started.
     """
     bookmark = _delete_preflight(paths, project, entry)
     record = entry.record
@@ -477,10 +489,17 @@ def delete_publication(paths: Paths, project: ProjectConfig, entry: PublicationE
     if bookmark is not None and source_commit is None:
         raise PubanonError('source bookmark has no recorded source commit')
     completed = []
-    remaining = ['source bookmark', 'archive bookmark', 'private recovery record']
+    remaining = [
+        'review directory',
+        'source bookmark',
+        'archive bookmark',
+        'private recovery record',
+    ]
     path = _records.publication_path(paths, project.name, entry.commit)
     try:
         _inspection.clean_inspect(paths, project.name, commit=entry.commit)
+        completed.append('review directory removed or absent')
+        remaining.pop(0)
         if bookmark is not None and source_commit is not None:
             _source.remove_bookmark(bookmark, source_commit)
         completed.append(
@@ -540,7 +559,7 @@ def inspect_publication(
         refresh: Replace the selected copy instead of refusing local edits.
 
     Returns:
-        Path to the selected commit's read-only review directory.
+        Path to the read-only review directory for the selected commit.
 
     Raises:
         PubanonError: The saved commit or objects are missing or inconsistent,
@@ -586,7 +605,9 @@ def inspect_publication(
 
 
 def preserve_previous_tip(paths: Paths, project: str, candidate: CandidateRecord) -> None:
-    """Retain the complete old history, including recordless commits, before transport.
+    """Archive the previous main tip before a replacement or withdrawal.
+
+    Ordinary publications and candidates without a previous tip do nothing.
 
     Raises:
         PubanonError: The previous publication archive cannot be verified or
@@ -601,15 +622,19 @@ def publications(
 ) -> tuple[PublicationEntry, ...]:
     """List the union of confirmed records and operational published history.
 
-    Candidate and repair references are never publication roots. A missing
-    private record object remains listed with an unknown Git commit time.
-    `include_deleted` exposes underlying history for publication operations,
-    without restoring locally deleted entries to the snapshot list.
+    Candidate and repair references are never publication roots. Records whose
+    Git objects are missing retain an unknown commit time.
 
-    Descendants precede ancestors. Independent ready entries use confirmation
-    time, falling back to commit time, with deterministic object-ID
-    tie-breaking. Invalid records or archive ownership fail the operation
-    without a partial result.
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        include_deleted: Include reachable history hidden by local deletion
+            markers without restoring deleted records.
+
+    Returns:
+        Entries with descendants before ancestors. Among independent entries
+        ready to list, newer confirmation times come first, using commit time
+        as a fallback and object IDs to break ties.
 
     Raises:
         PubanonError: Records, deletion markers, archive ownership, or the
@@ -648,6 +673,11 @@ def publications(
     for oid, record in records.items():
         if record.tag_intent is not None:
             tags[oid].add(record.tag_intent)
+    withdrawn_by = {
+        publication.commit: withdrawal.withdrawing
+        for withdrawal in _withdrawals.load_withdrawals(paths, project)
+        for publication in withdrawal.withdrawn
+    }
     entries = {
         oid: PublicationEntry(
             oid,
@@ -655,6 +685,7 @@ def publications(
             datetime.fromtimestamp(graph[oid][0], UTC) if oid in graph else None,
             records.get(oid),
             main is not None and oid not in current,
+            withdrawn_by.get(oid),
         )
         for oid in known
     }
@@ -679,6 +710,8 @@ def record_publication(
         PubanonError: Retained objects or provenance cannot be verified, or an
             archive or confirmation record cannot be persisted. Earlier writes
             remain available for retry.
+        KeyboardInterrupt: A record write was interrupted before replacement.
+            Earlier archives and records remain.
     """
     _verification.verify_publication_objects(paths, project.name, candidate)
     commits = (candidate.commit, *(entry.new for entry in candidate.replayed))
@@ -726,7 +759,8 @@ def select_publication(
         project: Registered project name.
         selector: `latest` for recorded current main, or a supported release
             label or hexadecimal commit prefix.
-        include_deleted: Include locally deleted publication records in lookup.
+        include_deleted: Include still-reachable commits hidden by local
+            deletion markers. This cannot recover deleted records.
         entries: Reuse a catalog from `publications` with the same
             `include_deleted` setting, read under the same project lock.
 
@@ -779,6 +813,10 @@ def select_publication(
 def source_cleanup_guidance(project: ProjectConfig, entry: PublicationEntry) -> tuple[str, ...]:
     """Describe existing detached source worktrees without suggesting creation.
 
+    Returns:
+        Display lines pairing each preserved detached worktree with removal
+        guidance, or an empty tuple when none can be identified.
+
     Raises:
         PubanonError: Available source worktree registrations cannot be read or
             are malformed.
@@ -818,6 +856,11 @@ def source_guidance(
 ) -> tuple[str, ...]:
     """Describe complete-source recovery and user-managed worktree commands.
 
+    Returns:
+        Display lines with replay provenance when applicable, followed by
+        source recovery details and worktree guidance or an explanation of why
+        recovery is unavailable.
+
     Raises:
         PubanonError: Verified source worktree registrations or the suggested
             worktree location cannot be inspected.
@@ -825,13 +868,13 @@ def source_guidance(
     record = entry.record
     if record is None:
         return ('Source: not recorded; the original source location cannot be verified.',)
-    lines: tuple[str, ...] = ()
+    lines = ()
     if record.derivation is not None:
         derivation = record.derivation
         lines = (
-            display_field('Original snapshot', derivation.original),
-            display_field('Correction snapshot', derivation.correction),
-            display_field('Source input', derivation.original_source or 'unknown'),
+            f'Original snapshot: {derivation.original}',
+            f'Correction snapshot: {derivation.correction}',
+            f'Source input: {derivation.original_source or "unknown"}',
             'The published files may differ from this source input after replaying changes.',
         )
     source_commit = _records.publication_source(record)
@@ -851,6 +894,7 @@ def source_guidance(
     if recovery.status == 'unavailable' or recovery.source_path is None:
         return (
             *lines,
+            f'Recorded source repository: {display_path(record.source_bookmark.source_path)}',
             f'Source unavailable: {escape(recovery.reason or "source repository is missing")}',
         )
     return (
@@ -902,6 +946,10 @@ def refresh_source_tags(
         entries: Publication entries from which tag targets are chosen.
         matches: Precomputed matches keyed by published snapshot ID, or `None`
             to compute them from `entries`.
+
+    Returns:
+        Unescaped warning messages for failed updates. The tuple is empty when
+        tagging is disabled or there are no warnings.
 
     Raises:
         PubanonError: The source history cannot be read for matching.

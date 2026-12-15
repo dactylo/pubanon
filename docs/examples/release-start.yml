@@ -1,8 +1,8 @@
-# Starter workflow that starts pubanon's starter release workflow.
+# Start the release workflow after CI passes.
 #
 # Copy this file and release.yml to .github/workflows/ beside the starter CI
 # workflow (ci.yml), and commit them. See the comments in release.yml and
-# "Publish pages after the package upload" in pubanon's guide.
+# "Publish pages after the package upload" in the guide.
 #
 # After each successful push run of the workflow named CI on the default branch
 # of a public repository, this workflow checks whether that commit carries the

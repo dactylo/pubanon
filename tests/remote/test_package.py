@@ -127,6 +127,9 @@ def test_fetch_actual_child_is_reaped_after_timeout(monkeypatch: pytest.MonkeyPa
         launched.append(process)
         return process
 
+    monkeypatch.setattr(
+        _package, '_monotonic', lambda: _package._PYPI_TIMEOUT if launched else 0.0
+    )
     monkeypatch.setattr(_package.subprocess, 'Popen', launch)
     monkeypatch.setattr(
         _package,
@@ -134,7 +137,7 @@ def test_fetch_actual_child_is_reaped_after_timeout(monkeypatch: pytest.MonkeyPa
         lambda: [sys.executable, '-c', 'import threading; threading.Event().wait()'],
     )
     with pytest.raises(ObservationTimeoutError):
-        _package._fetch('https://example.invalid', timeout=0.2)
+        _package._fetch('https://example.invalid')
     assert len(launched) == 1
     assert launched[0].returncode is not None
 
@@ -551,11 +554,6 @@ def test_release_state_refuses_unexpected_status_without_exposing_response(
     assert raised.value.recovery is not None
     assert 'Rerun pubanon package watch' in raised.value.recovery
     assert response_canary not in raised.value.render()
-
-
-def test_release_state_refuses_unknown_index() -> None:
-    with pytest.raises(PubanonError, match='unsupported package index'):
-        release_state('other-index', 'demo', '1.2.3')
 
 
 def test_release_state_returns_matching_release_files_in_response_order(

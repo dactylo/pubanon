@@ -1,8 +1,10 @@
 import os
 import re
 import subprocess
+import tomllib
 from collections.abc import Callable, Sequence
 from dataclasses import replace
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Literal, Unpack
 from unittest.mock import patch
@@ -19,14 +21,18 @@ from pubanon._snapshots import (
     _reports,
     _store,
     _verification,
+    _withdrawals,
 )
 from pubanon._snapshots._candidate import _write_tree
 from pubanon._snapshots._source import (
     Entry,
     PinnedSource,
     Snapshot,
+    SourceBookmark,
+    bookmark_ref,
     read_snapshot,
 )
+from pubanon._snapshots._withdrawal import WithdrawnPublication
 from pubanon._terminal import color_context
 from tests._git import RunGitOptions, git_bytes, git_env, oracle_tree
 from tests._permissions import assert_private_mode
@@ -127,10 +133,25 @@ def pinned() -> PinnedSource:
     return PinnedSource('a' * 40, 'ref', 'refs/heads/main', 'a' * 40)
 
 
+def record_withdrawn_name(paths: Paths, project: ProjectConfig, name: str) -> None:
+    _withdrawals.record_withdrawal(
+        paths,
+        project.name,
+        _withdrawals.WithdrawalEntry(
+            project.owner,
+            project.repo,
+            '1' * 40,
+            '2' * 40,
+            (WithdrawnPublication('3' * 40, (name,)),),
+        ),
+    )
+
+
 def replacement_history(
     tmp_path: Path,
     *,
     stage: bool = False,
+    count: int = 3,
 ) -> tuple[Paths, GlobalConfig, ProjectConfig, tuple[str, ...]]:
     paths = make_paths(tmp_path)
     g, project = configs(tmp_path)
@@ -138,7 +159,7 @@ def replacement_history(
         g = replace(g, accounts={'github': 'stage-owner'})
         project = replace(project, owner='stage-owner', stage_repo='staging-repo')
     commits: list[str] = []
-    for index in range(3):
+    for index in range(count):
         record = _candidate.build_candidate(
             paths,
             g,
@@ -360,9 +381,14 @@ def test_build_candidate_refuses_unsupported_snapshot_state(tmp_path: Path) -> N
         )
 
 
-def test_build_candidate_refuses_when_record_exists(tmp_path: Path) -> None:
+@pytest.mark.parametrize('dangling', [False, True])
+def test_build_candidate_refuses_when_record_exists(tmp_path: Path, dangling: bool) -> None:
     paths, project_config, _record = build(tmp_path)
     global_config, _ = configs(tmp_path)
+    if dangling:
+        path = _records.candidate_path(paths, project_config.name)
+        path.unlink()
+        path.symlink_to(tmp_path / 'missing')
 
     with pytest.raises(PubanonError, match='snapshot is already prepared'):
         _candidate.build_candidate(
@@ -876,6 +902,7 @@ def test_correction_preserves_exact_message_with_configured_template(
     paths = make_paths(tmp_path)
     g, project = configs(tmp_path)
     message = 'Keep {tag}\n\n'
+    override = 'Correct {version}\n\n'
     original = _candidate.build_candidate(
         paths,
         g,
@@ -895,15 +922,16 @@ def test_correction_preserves_exact_message_with_configured_template(
             source_snapshot(),
             pinned(),
             '1.2.3',
-            message if explicit else None,
+            override if explicit else None,
             replaces=original.commit,
             replace_scope='one',
         ),
     )
 
     raw = git_bytes(store, 'cat-file', 'commit', record.commit)
-    assert record.message == message
-    assert raw.partition(b'\n\n')[2] == message.encode() + b'\n'
+    expected = override if explicit else message
+    assert record.message == expected
+    assert raw.partition(b'\n\n')[2] == expected.encode() + b'\n'
 
 
 @pytest.mark.parametrize('tags', [(), ('v1.2.3',), ('v1.2.3', 'v2.0.0')])
@@ -1250,7 +1278,7 @@ def test_replacement_descendants_batches_selected_walk(tmp_path: Path) -> None:
     counts: list[int] = []
     for later in (0, 1, 3):
         with patch('subprocess.Popen', wraps=subprocess.Popen) as processes:
-            descendants = _candidate.replacement_descendants(store, commits[0], commits[later])
+            descendants = _store.replacement_descendants(store, commits[0], commits[later])
         assert descendants == tuple(commits[1 : later + 1])
         counts.append(processes.call_count)
     assert counts == [1, 1, 1]
@@ -1275,14 +1303,33 @@ def test_replacement_descendants_checks_only_selected_ancestry(tmp_path: Path) -
     tip = _commit('tip', selected)
     unrelated = _commit('unrelated')
 
-    assert _candidate.replacement_descendants(store, selected, tip) == (tip,)
+    assert _store.replacement_descendants(store, selected, tip) == (tip,)
     for chosen in (merge, root):
         with pytest.raises(PubanonError, match='replacement history is not linear'):
-            _candidate.replacement_descendants(store, chosen, tip)
+            _store.replacement_descendants(store, chosen, tip)
     with pytest.raises(PubanonError, match='outside published main history'):
-        _candidate.replacement_descendants(store, unrelated, branch)
+        _store.replacement_descendants(store, unrelated, branch)
     with pytest.raises(PubanonError, match='nothing to replace'):
-        _candidate.replacement_descendants(store, root, None)
+        _store.replacement_descendants(store, root, None)
+
+
+def test_replacement_refuses_moving_a_withdrawn_alias_before_saving(tmp_path: Path) -> None:
+    paths, g, project, commits = replacement_history(tmp_path)
+    store = _store.store_path(paths, project.name)
+    git_bytes(store, 'update-ref', '-d', _candidate.CANDIDATE_REF)
+    git_bytes(store, 'update-ref', 'refs/tags/stable', commits[0])
+    record_withdrawn_name(paths, project, 'stable')
+    with pytest.raises(PubanonError, match='stable was withdrawn'):
+        _candidate.build_candidate(
+            paths,
+            g,
+            project,
+            _candidate.CandidateInputs(
+                source_snapshot(), pinned(), None, None, replaces=commits[0], replace_scope='one'
+            ),
+        )
+    assert _candidate.read_ref(store, _candidate.CANDIDATE_REF) is None
+    assert _records.load_candidate(paths, project.name) is None
 
 
 def test_second_candidate_has_sole_parent_and_diff_summary(tmp_path: Path) -> None:
@@ -1337,7 +1384,7 @@ def test_store_write_refuses_damaged_store_inside_ancestor_repository(
             args, store=store, failure='unusable snapshot store', input_bytes=b'new object\n'
         )
 
-    assert 'not a git repository' in error.value.render()
+    assert re.match(r'exit status [1-9]\d*\b', error.value.fact or '')
     assert git_bytes(ancestor, 'for-each-ref') == refs
     assert git_bytes(ancestor, 'cat-file', '--batch-all-objects', '--batch-check') == objects
 
@@ -1367,6 +1414,34 @@ def test_unchanged_correction_warns_and_stays_distinct_with_same_second_timestam
     assert record.commit != commits[-1]
     assert 'unchanged files and commit message' in capsys.readouterr().out
     assert _verification.verify_retained_candidate(paths, g, project, record, env={}) == snapshot
+
+
+def test_withdrawal_publication_record_omits_replacement_fields(tmp_path: Path) -> None:
+    paths, project, record = build(tmp_path)
+    source = project.source_path
+    record = replace(
+        record,
+        replaces='1' * 40,
+        replace_scope='withdraw',
+        prestate_main='2' * 40,
+        tip=record.commit,
+        poststate_tags={},
+        source_bookmark=SourceBookmark(
+            source, source / '.git', bookmark_ref(project.name, record.commit)
+        ),
+    )
+    confirmed = datetime(2026, 1, 1, tzinfo=UTC)
+    for _attempt in range(2):
+        publication = _candidate.publication_record(
+            paths, project.name, record, record.commit, confirmed
+        )
+        _records.save_publication(paths, project.name, publication)
+        assert _records.load_publication(paths, project.name, record.commit) == publication
+        data = tomllib.loads(
+            _records.publication_path(paths, project.name, record.commit).read_text()
+        )
+        assert data['schema_version'] == 1
+        assert {'replaces', 'replace_scope'}.isdisjoint(data)
 
 
 def test_write_tree_accepts_distinct_paths(tmp_path: Path) -> None:

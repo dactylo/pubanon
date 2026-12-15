@@ -52,10 +52,7 @@ IDENTITY_PROBLEMS_RECOVERY = (
     'current identity, use `pubanon prepare --replace all`'
 )
 
-_INTERRUPTED = (
-    'Interrupted. The repository may already be public; rerun pubanon repo reveal to verify '
-    'and record it.'
-)
+_INTERRUPTED = 'Interrupted. The repository may already be public.'
 _POST_FLIP_FAILURE_MESSAGE = 'the repository is now public but post-flip verification failed'
 _POST_FLIP_POLL_SECONDS = 5
 _POST_FLIP_RECOVERY = 'fix the reported drift, then rerun pubanon repo reveal'
@@ -614,9 +611,9 @@ def gate_host_fields(
         p: Project configuration whose settings are gated.
 
     Raises:
-        PubanonError: Repository settings are missing, or the description or
-            default branch matches an active content rule. The diagnostic
-            identifies the matching value.
+        PubanonError: Settings are missing, private paths cannot be resolved,
+            or a field matches an active rule. A match identifies the field and
+            its value.
     """
     if p.settings is None:
         raise PubanonError('repository settings are missing')
@@ -636,8 +633,8 @@ def gate_host_fields(
                     'change the description with pubanon init --edit, then rerun'
                     if name == 'description'
                     else (
-                        'change settings.default_branch in '
-                        f'{display_path(paths.project_file(p.name))}, then rerun'
+                        'the default branch must be main. Review the matching content rule, '
+                        'then rerun'
                     )
                 ),
             )
@@ -674,8 +671,8 @@ def _verify_before_flip(
     dest: Destination,
     *,
     already_public: bool = False,
-) -> tuple[str, str]:
-    """Verify, ask, and recheck before recording public visibility; return commit and digest."""
+) -> str:
+    """Verify and recheck the publication, then return the accepted exposure digest."""
     commit, tags = _verify_refs(paths, p, dest)
     checks = _verify_checks(p, commit)
     package = _verify_package_observation(paths, p, dest)
@@ -705,6 +702,10 @@ def _verify_before_flip(
     )
     try:
         _confirm_disclosure(paths, p, deleted, already_public=already_public)
+        if not already_public:
+            _verify_refs(paths, p, dest)
+            _verify_settings(paths, g, p)
+            _verify_release_pages(paths, g, p, dest)
         _actions.require_unchanged(actions)
     except KeyboardInterrupt:
         raise OperationCanceled(_actions.cancel_message(deleted)) from None
@@ -715,7 +716,7 @@ def _verify_before_flip(
             note = _actions.deletion_note(deleted)
             exc.fact = f'{exc.fact}\n{note}' if exc.fact else note
         raise
-    return commit, accepted
+    return accepted
 
 
 def repo_create(
@@ -734,13 +735,14 @@ def repo_create(
         paths: Derived pubanon configuration and data paths.
         g: Global publication identity configuration.
         p: Project publication configuration.
-
         yes: Whether to skip the creation confirmation.
 
     Raises:
         PubanonError: A disclosure gate, host precondition, creation, or
             postcondition fails. A failed creation or postcondition may leave a
             repository on the host.
+        OperationCanceled: Creation is declined or interrupted. An interruption
+            during creation or verification can leave a repository on the host.
     """
     _require_supported_settings(paths, p)
     candidate = load_candidate(paths, p.name)
@@ -781,6 +783,11 @@ def repo_create(
                 'then run pubanon repo create'
             ),
         )
+    except (OperationCanceled, KeyboardInterrupt) as exc:
+        raise OperationCanceled(
+            'Repository creation was interrupted. The repository may already exist.',
+            recovery='pubanon repo create',
+        ) from exc
     except RepositoryCreationUncertainError as exc:
         raise PubanonError(
             'repository creation outcome is unknown; the repository may already exist',
@@ -791,6 +798,11 @@ def repo_create(
     try:
         _host.verify_destination(paths, g, p)
         remote = _host.ls_remote(dest, paths, p.name)
+    except (OperationCanceled, KeyboardInterrupt) as exc:
+        raise OperationCanceled(
+            'The repository was created, but verification was interrupted.',
+            recovery='pubanon repo create',
+        ) from exc
     except PubanonError as exc:
         raise PubanonError(
             'repository creation is partial; post-create verification failed',
@@ -836,10 +848,17 @@ def reveal(
         p: Project publication configuration.
 
     Raises:
-        PubanonError: Any candidate, identity, phase, verification,
-            confirmation, mutation, or configuration update fails. The host may
-            already be public when a mutation or later step fails; no rollback
-            is performed.
+        PubanonError: Verification, a host change or a configuration update
+            fails. Deleted Actions logs stay deleted and the repository may
+            already be public.
+        OperationCanceled: The operator cancels at a prompt or interrupts
+            prompt input, log deletion, final disclosure checks, the switch to
+            public visibility and its follow-up checks and save, or reads or
+            changes in the immutable release offer.
+        KeyboardInterrupt: Another step was interrupted, such as an initial Git
+            or GitHub read. Earlier changes stand. If the host was already
+            public and the project write stopped before replacement, local
+            visibility is still private.
     """
     _require_supported_settings(paths, p)
     _ensure_candidate_outcome_known(paths, p.name)
@@ -852,12 +871,14 @@ def reveal(
     if host_visibility == 'private' and p.visibility == 'private':
         destination = _host.verify_destination(paths, g, p)
         heading(f'Make {escape(owner)}/{escape(repo)} public')
-        _commit, accepted = _verify_before_flip(paths, g, p, destination)
+        accepted = _verify_before_flip(paths, g, p, destination)
         try:
             _set_public_visibility(p)
             _converge_public(paths, g, p, host_changed=True, accepted_exposure=accepted)
         except KeyboardInterrupt:
-            raise OperationCanceled(_INTERRUPTED) from None
+            raise OperationCanceled(
+                _INTERRUPTED, recovery='rerun pubanon repo reveal to verify and record it'
+            ) from None
         _immutable.offer(p, destination)
         return
 
@@ -877,7 +898,7 @@ def reveal(
             visibility=host_visibility,
         )
         try:
-            _commit, accepted = _verify_before_flip(paths, g, p, destination, already_public=True)
+            accepted = _verify_before_flip(paths, g, p, destination, already_public=True)
         except OperationCanceled:
             raise
         except PubanonError as exc:

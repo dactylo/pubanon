@@ -40,7 +40,7 @@ from pubanon._terminal import (
 
 if TYPE_CHECKING:
     import argparse
-    from collections.abc import Callable, Iterable, Sequence
+    from collections.abc import Callable, Iterable
 
 
 def _group_handler(args: argparse.Namespace) -> Callable[[argparse.Namespace], None] | None:
@@ -83,7 +83,7 @@ def _dispatch(args: argparse.Namespace) -> None:
     def _dispatch_setup(args: argparse.Namespace) -> None:
         _setup.setup(edit=args.edit)
 
-    handlers: dict[str, Callable[[argparse.Namespace], None]] = {
+    handlers = {
         'audit': _audit.command_audit,
         'clean': cli_history.command_clean,
         'delete': cli_history.command_delete,
@@ -135,12 +135,11 @@ def _print_installed_version() -> None:
     print(f'pubanon {installed_version}')
 
 
-def _main(argv: Sequence[str] | None = None) -> int:
+def _main(arguments: list[str]) -> int:
     """Parse and dispatch one command, translating failures to process exit statuses."""
     with ExitStack() as contexts:
         try:
             parser = _arguments.build_parser()
-            arguments = list(sys.argv[1:] if argv is None else argv)
             contexts.enter_context(color_context(parser.selected_color_mode(arguments)))
             args = parser.parse_args(arguments)
             contexts.enter_context(verbose_context(getattr(args, 'verbose', False)))
@@ -189,7 +188,7 @@ def main(argv: Iterable[str] | None = None) -> int:
     other work.
 
     Args:
-        argv: Arguments excluding the executable, or None for process
+        argv: Arguments excluding the executable, or `None` for process
             arguments.
 
     Returns:

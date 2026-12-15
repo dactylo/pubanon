@@ -6,6 +6,7 @@ from contextlib import suppress
 from pathlib import Path
 
 from pubanon import _filesystem, _policy
+from pubanon._changelog import version_from_tag
 from pubanon._config import (
     GlobalConfig,
     Paths,
@@ -14,7 +15,7 @@ from pubanon._config import (
     fingerprint,
 )
 from pubanon._errors import PubanonError
-from pubanon._snapshots import _audit, _candidate, _records, _store, _verification
+from pubanon._snapshots import _audit, _candidate, _records, _store, _verification, _withdrawal
 from pubanon._snapshots._records import (
     STATE_UNKNOWN_OUTCOME,
     CandidateRecord,
@@ -35,7 +36,7 @@ def _rewritten_change_report(
     paths: Paths, project: str, record: CandidateRecord, *, complete: bool = False
 ) -> str:
     """Describe each replacement against its own original release."""
-    if record.replaces is None:
+    if record.replaces is None or record.replace_scope == 'withdraw':
         return ''
     store = _store.candidate_store_path(paths, project)
     pairs: list[tuple[str, str, tuple[_records.Resolution, ...]]] = [
@@ -83,12 +84,13 @@ def _rewritten_change_report(
 
 def _candidate_change_summary(
     paths: Paths, project: str, record: CandidateRecord
-) -> tuple[str, Path]:
-    """Bound terminal diff statistics and retain a complete private file report."""
+) -> tuple[str, Path, int]:
+    """Return bounded diff statistics, the complete report path and its file count."""
     store = _store.candidate_store_path(paths, project)
     args = ['diff-tree', '--no-commit-id', '-r', '--root', '--no-renames']
     tip = record.commit if record.tip is None else _records.candidate_tip(record)
-    revisions = [tip] if record.prestate_main is None else [record.prestate_main, tip]
+    base = record.replaces if record.replace_scope == 'withdraw' else record.prestate_main
+    revisions = [tip] if base is None else [base, tip]
     summary = (
         _candidate.git_result(
             [*args, '--stat', '--stat-count=20', *revisions],
@@ -105,6 +107,7 @@ def _candidate_change_summary(
     ).decode(errors='surrogateescape')
     rewritten = _rewritten_change_report(paths, project, record, complete=True)
     path = create_data_dirs(paths, project) / f'candidate-files-{record.commit}.txt'
+    count = 0
     descriptor = None
     try:
         descriptor = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
@@ -114,6 +117,7 @@ def _candidate_change_summary(
             handle.write('Added lines, removed lines, path (binary files use -):\n')
             for line in complete.split('\n'):
                 if line:
+                    count += 1
                     handle.write(escape(line.replace('\t', '  ')) + '\n')
             if rewritten:
                 handle.write(rewritten + '\n')
@@ -125,15 +129,28 @@ def _candidate_change_summary(
     heading = (
         'first release' if record.prestate_main is None else 'since recorded publication base'
     )
+    if record.replace_scope == 'withdraw':
+        heading = 'since kept release'
     lines = '\n'.join(
         f'  {escape(line.removeprefix(" "))}'
         for line in (summary or '0 files changed').split('\n')
     )
-    return f'{heading}\n{lines}', path
+    return f'{heading}\n{lines}', path, count
 
 
 def inspect_next_action(record: CandidateRecord, g: GlobalConfig, p: ProjectConfig) -> str:
-    """Return the next inspection action, prioritizing an unknown publish outcome."""
+    """Return the next inspection action, prioritizing an unknown publish outcome.
+
+    Args:
+        record: Retained snapshot and saved configuration fingerprint.
+        g: Current global configuration.
+        p: Current project configuration.
+
+    Returns:
+        `pubanon publish --resolve` for an unknown outcome, `pubanon publish`
+        when the configuration still matches, or instructions to prepare again.
+        Only `pubanon publish` allows staging guidance to take over.
+    """
     if record.state == STATE_UNKNOWN_OUTCOME:
         return 'pubanon publish --resolve'
     if fingerprint(g, p) == record.fingerprint:
@@ -143,6 +160,16 @@ def inspect_next_action(record: CandidateRecord, g: GlobalConfig, p: ProjectConf
 
 def replacement_scope_row(paths: Paths, project: str, record: CandidateRecord) -> tuple[str, str]:
     """Describe how much published history a replacement rewrites.
+
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        record: Correction or whole-history replacement. The latter requires
+            the previous published tip.
+
+    Returns:
+        The `Scope` label and its display value, with a styled warning and
+        snapshot count for whole-history replacement.
 
     Raises:
         PubanonError: A whole-history replacement lacks its published starting
@@ -169,6 +196,34 @@ def _replacement_scope_rows(
         if removed:
             rows.append(('Removed tags', style(escape(', '.join(removed)), 'warning')))
     return rows
+
+
+def snapshot_operation(record: CandidateRecord) -> str:
+    """Name the prepared operation for verbose reports."""
+    if record.replace_scope == 'withdraw':
+        return 'withdrawal'
+    return 'replacement' if record.replaces is not None else 'new'
+
+
+def snapshot_tags(record: CandidateRecord, *, final: bool = False) -> str:
+    """List escaped tags on the selected snapshot or its final staged commit.
+
+    Args:
+        record: Prepared snapshot, including any tags selected for correction.
+        final: Use tags on the resulting tip when replay has finished.
+
+    Returns:
+        Sorted tags separated by commas, or an empty string for an untagged
+        snapshot.
+    """
+    if final and record.tip is not None and record.poststate_tags is not None:
+        tags = [tag for tag, oid in record.poststate_tags.items() if oid == record.tip]
+        return escape(', '.join(sorted(tags)))
+    if record.replace_scope == 'one':
+        tags = [tag for tag, oid in record.prestate_tags.items() if oid == record.replaces]
+        if tags:
+            return escape(', '.join(sorted(tags)))
+    return escape(record.tag_intent or '')
 
 
 def tree_paths(paths: Paths, project: str, commit: str) -> list[str]:
@@ -202,8 +257,12 @@ def tree_paths(paths: Paths, project: str, commit: str) -> list[str]:
 def credential_warning(paths: Paths, project: str, record: CandidateRecord) -> str:
     """Describe credential-like files included in the prepared publication history.
 
+    Returns:
+        A styled warning listing distinct credential-like paths, or an empty
+        string when none are present.
+
     Raises:
-        PubanonError: A retained commit's paths cannot be read.
+        PubanonError: Cannot read paths from a retained commit.
     """
     commits = (record.commit, *(entry.new for entry in record.replayed))
     secrets = sorted(
@@ -224,28 +283,69 @@ def credential_warning(paths: Paths, project: str, record: CandidateRecord) -> s
     )
 
 
+def withdrawal_report(
+    paths: Paths, project: str, record: CandidateRecord
+) -> tuple[str, list[tuple[str, str]]]:
+    """Describe the frozen withdrawal in a sentence and three terminal fields.
+
+    Args:
+        paths: Local configuration and data locations.
+        project: Registered project name.
+        record: Withdrawal candidate whose `replaces` identifies the published
+            commit to keep.
+
+    Raises:
+        PubanonError: The retained withdrawal lacks a kept commit or its
+            published history cannot be read or validated.
+    """
+    kept = record.replaces
+    if kept is None or record.replace_scope != 'withdraw':
+        raise PubanonError('snapshot is not a release withdrawal')
+    store = _store.candidate_store_path(paths, project)
+    descendants = _store.replacement_descendants(store, kept, record.prestate_main)
+    line = _withdrawal.derive_withdrawal(store, kept, descendants, record.prestate_tags)
+    tags = _withdrawal.tag_order(tag for tag, oid in line.kept_tags.items() if oid == kept)
+    label = next((tag for tag in reversed(tags) if version_from_tag(tag) is not None), kept[:7])
+    count = len(line.withdrawn)
+    summary = f'Snapshot withdraws {count} publication{"s" if count != 1 else ""} after {label}.'
+    rows = [
+        ('Kept', f'{escape(", ".join(tags) or "untagged")} ({kept[:7]})'),
+        (
+            'Withdrawn',
+            '\n'.join(
+                f'{item.commit[:7]} {escape(", ".join(item.tags) or "untagged")}'
+                for item in line.withdrawn
+            ),
+        ),
+        ('New', f'{escape(record.tag_intent or "untagged")}, only parent {kept[:7]}'),
+    ]
+    return summary, rows
+
+
 def _candidate_report_details(
     paths: Paths,
     proof: _verification.ObjectProof,
     p: ProjectConfig,
     *,
     extra_rows: Sequence[tuple[str, str]] = (),
-) -> str:
-    """Render common factual details from verified object evidence."""
+    verification_pending: bool = False,
+) -> tuple[str, int]:
+    """Return the shared report and the number of changed files."""
     record = proof.record
     snapshot = proof.snapshot
     identity = escape(proof.identity.decode(errors='surrogateescape'))
-    summary, file_list = _candidate_change_summary(paths, p.name, record)
+    summary, file_list, count = _candidate_change_summary(paths, p.name, record)
     tip = record.tip if record.tip is not None else record.commit
-    tag = 'untagged' if record.tag_intent is None else escape(record.tag_intent)
+    tag = snapshot_tags(record) or 'untagged'
     if record.state == STATE_UNKNOWN_OUTCOME:
         state = 'publication outcome unknown'
     elif record.replaces is not None and record.tip is None:
         state = 'preparation incomplete'
     else:
-        state = 'prepared'
+        state = 'verification pending' if verification_pending else 'prepared'
     multi_snapshot = record.replaces is not None and tip != record.commit
-    title = f'Prepared snapshots ({state})' if multi_snapshot else f'Snapshot {tag} ({state})'
+    group = 'Rewritten snapshots' if verification_pending else 'Prepared snapshots'
+    title = f'{group} ({state})' if multi_snapshot else f'Snapshot {tag} ({state})'
     rows = [
         (
             'Destination',
@@ -258,10 +358,7 @@ def _candidate_report_details(
     ]
     if multi_snapshot:
         rows.append(('Correction version', tag))
-        final_tags = sorted(
-            tag for tag, commit in (record.poststate_tags or {}).items() if commit == tip
-        )
-        rows.append(('Final version', ', '.join(escape(tag) for tag in final_tags) or 'untagged'))
+        rows.append(('Final version', snapshot_tags(record, final=True) or 'untagged'))
     message_label = 'Correction message' if multi_snapshot else 'Message'
     message_lines = record.message.rstrip('\n').split('\n')
     message = (
@@ -276,7 +373,7 @@ def _candidate_report_details(
     rows.append(
         ('Final snapshot changes' if multi_snapshot else 'Changes', summary_heading + '\n' + rest)
     )
-    if record.replaces is not None:
+    if record.replaces is not None and record.replace_scope != 'withdraw':
         rows.append(('Replaces', display_commit(record.replaces)))
         rows.extend(_replacement_scope_rows(paths, p.name, record))
         if multi_snapshot:
@@ -291,20 +388,22 @@ def _candidate_report_details(
     if verbose_enabled():
         rows.extend(
             [
-                ('Operation', 'replacement' if record.replaces is not None else 'new'),
+                ('Operation', snapshot_operation(record)),
                 (
                     'Correction source commit' if multi_snapshot else 'Source commit',
                     record.pinned.commit,
                 ),
                 ('Snapshot commit', tip),
-                ('Snapshot tree', record.tree),
+                ('Correction tree' if multi_snapshot else 'Snapshot tree', record.tree),
             ]
         )
     lines = [style(title, 'heading'), render_fields(rows, align_continuations=False)]
+    if record.replace_scope == 'withdraw':
+        lines.append(render_fields(withdrawal_report(paths, p.name, record)[1]))
     warning = credential_warning(paths, p.name, record)
     if warning:
         lines.append(warning)
-    return '\n'.join(lines)
+    return '\n'.join(lines), count
 
 
 def inspect_report(
@@ -328,11 +427,13 @@ def inspect_report(
         p: Active project configuration.
 
     Returns:
-        Publication identity, diff, exception, and gate facts.
+        A terminal report covering publication identity, the diff, included
+        credential-like paths, configuration and check status.
 
     Raises:
-        PubanonError: The candidate diff and complete private file report
-            cannot be produced.
+        PubanonError: The diff or path list cannot be read, withdrawal history
+            cannot be checked, or the complete private file report cannot be
+            saved.
     """
     record = proof.record
     configuration_unchanged = fingerprint(g, p) == record.fingerprint
@@ -349,12 +450,25 @@ def inspect_report(
             'snapshot cannot publish'
         )
     configuration_kind = 'success' if configuration_unchanged else 'warning'
-    checks = 'no sensitive terms found when prepared; snapshot verified; '
+    pending = _records.rewrite_incomplete(paths, p.name, record)
+    if pending:
+        checks = 'final content checks pending; '
+    elif record.replayed:
+        checks = (
+            'correction and changed replay content checked when prepared. '
+            'Use pubanon audit to review published history. '
+        )
+    else:
+        checks = 'no sensitive terms found when prepared; snapshot verified; '
     checks += style('GitHub not rechecked', 'warning')
+    if record.replace_scope == 'withdraw':
+        checks += '; withdrawn release pages are checked and deleted at publish'
     rows = [('Checks', checks)]
     if verbose_enabled() or not configuration_unchanged:
         rows.append(('Publication configuration', style(configuration, configuration_kind)))
-    details = _candidate_report_details(paths, proof, p, extra_rows=rows)
+    details, _ = _candidate_report_details(
+        paths, proof, p, extra_rows=rows, verification_pending=pending
+    )
     return details + _rewritten_change_report(paths, p.name, record)
 
 
@@ -362,12 +476,12 @@ def publication_report(
     paths: Paths,
     proof: _verification.ObjectProof,
     p: ProjectConfig,
-) -> str:
+) -> tuple[str, int]:
     """Render retained candidate facts for a publication preview.
 
     Use verified object evidence to report retained metadata, file changes, and
-    credential exceptions. The caller supplies current gate and live-host
-    verification facts; this report does not perform or claim those checks.
+    included credential-like paths. The caller supplies current gate and host
+    verification facts separately.
     The returned terminal report bounds its displayed file list and writes a
     separate complete private file report. The caller must hold the project
     lock for the complete operation.
@@ -378,10 +492,12 @@ def publication_report(
         p: Active project configuration.
 
     Returns:
-        The shared factual report without inspection-only instructions.
+        The report without inspection instructions and the file count from the
+        complete diff, including deletions.
 
     Raises:
-        PubanonError: The candidate diff or complete file report cannot be
-            produced.
+        PubanonError: The diff or path list cannot be read, withdrawal history
+            cannot be checked, or the complete private file report cannot be
+            saved.
     """
     return _candidate_report_details(paths, proof, p)

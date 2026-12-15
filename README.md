@@ -46,7 +46,8 @@ saving.
 
 ### Select your project and files
 
-From a private source repository with no Git remote, run:
+Commit the files you want to publish in your private source repository before running `init`. The
+repository must have no Git remote.
 
 ```sh
 pubanon init
@@ -58,7 +59,9 @@ repository. See [project setup](docs/guide.md#initialize-a-project) for the indi
 
 ### Prepare and test
 
-Commit the changes you want to publish, including the package version when you have one:
+Commit any further changes, including the package version when you have one. If you connected a CI
+workflow or chose required checks, use both watch commands below. Otherwise, skip `stage watch` and
+`repo watch` and review the staging repository yourself.
 
 ```sh
 pubanon prepare
@@ -68,10 +71,10 @@ pubanon stage watch
 ```
 
 `prepare` saves the selected committed files as a local snapshot. `inspect` shows its details and a
-read-only review copy. `stage push` sends that exact snapshot to a private staging repository;
-`stage watch` waits for the configured CI checks. Review the files and results before continuing.
-See [version tags](docs/guide.md#version-tags) and
-[private staging](docs/guide.md#private-first-ci) for other version and CI choices.
+read-only review copy. `stage push` sends that exact snapshot to a private staging repository.
+`stage watch` waits for configured CI checks. Review the files and results before continuing. See
+[version tags](docs/guide.md#version-tags) and [private staging](docs/guide.md#private-first-ci)
+for other version and CI choices.
 
 ### Publish and make it public
 
@@ -83,9 +86,9 @@ pubanon repo reveal
 ```
 
 `repo create` creates or checks the final private repository. `publish` previews the release and
-asks before uploading it. `repo watch` waits for that repository's CI. Finally, `repo reveal`
-checks the publication and asks before making it public. Read its findings and
-[verification limits](docs/operations.md#post-publication-verification) before confirming.
+asks before uploading it. If you configured CI, `repo watch` waits for it in the final repository.
+Finally, `repo reveal` checks the publication and asks before making it public. Read its findings
+and [verification limits](docs/operations.md#post-publication-verification) before confirming.
 
 For the next release, commit your changes and repeat the preparation, staging, publication, and CI
 steps. You no longer need `repo create` or `repo reveal`. See

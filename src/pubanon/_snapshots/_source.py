@@ -88,13 +88,14 @@ class SourceBookmark:
 
 @dataclass(frozen=True)
 class SourceMatches:
-    """Describe identical source contents in the current checkout's history.
+    """Describe matching source trees in the history reachable from `HEAD`.
 
     Attributes:
         branch: Current branch name, or `HEAD` for a detached checkout.
-        latest: First matching commit in Git's topological history order.
-        count: Number of matching commits reachable from HEAD.
-        original_reachable: Whether the recorded source itself is reachable.
+        latest: First match in topological order, or `None` for no match.
+        count: Number of matching commits reachable from `HEAD`.
+        original_reachable: Whether the supplied source is itself a full commit
+            ID in that history.
     """
 
     branch: str
@@ -105,12 +106,15 @@ class SourceMatches:
 
 @dataclass(frozen=True)
 class SourceRecovery:
-    """Describe whether an exact source commit remains available.
+    """Describe the verified availability of an exact source commit.
 
     Attributes:
-        status: Whether the commit is protected, merely available, or missing.
-        source_path: Verified Git execution path when the commit is available.
-        reason: Why protection or recovery is incomplete, if applicable.
+        status: `protected` when the owned bookmark points to the commit,
+            `available` when the commit exists without verified protection, or
+            `unavailable` when it is missing or cannot be verified.
+        source_path: Verified checkout or Git directory for running Git, or
+            `None` when unavailable.
+        reason: Explanation of incomplete protection or recovery, if any.
     """
 
     status: Literal['protected', 'available', 'unavailable']
@@ -497,9 +501,16 @@ def matching_commits(root: Path, sources: Collection[str]) -> dict[str, SourceMa
 
     No refs or files change.
 
+    Args:
+        root: Source repository to search from `HEAD`.
+        sources: Source revisions to match by tree. A revision expression can
+            resolve to a tree, but only an exact full commit ID in the history
+            sets `original_reachable`.
+
     Returns:
-        Matches keyed by source commit, omitting missing original source
-        objects. A present source with no matching history has a zero count.
+        Matches keyed by the supplied revisions. Unresolvable trees are
+        omitted.
+        A resolved tree absent from the current history has zero matches.
 
     Raises:
         PubanonError: The current repository history cannot be read.
@@ -576,7 +587,7 @@ def pin(root: Path, rev: str) -> PinnedSource:
     symbolic = run_git(
         ['rev-parse', '--symbolic-full-name', '--verify', rev], cwd=root, check=False
     )
-    selector_name: str | None = None
+    selector_name = None
     if symbolic.returncode == 0 and symbolic.stdout:
         if not symbolic.stdout.endswith(b'\n') or b'\n' in symbolic.stdout[:-1]:
             raise PubanonError('Git returned an ambiguous ref selector')
@@ -598,8 +609,9 @@ def pin(root: Path, rev: str) -> PinnedSource:
                     'commit, then retry preparation.'
                 ),
             )
+        selector_oid = parse_oid(selector_result.stdout)
         commit_result = run_git(
-            ['rev-parse', '--verify', f'{selector_name}^{{commit}}'], cwd=root, check=False
+            ['rev-parse', '--verify', f'{selector_oid}^{{commit}}'], cwd=root, check=False
         )
         if commit_result.returncode != 0:
             raise PubanonError(
@@ -614,7 +626,7 @@ def pin(root: Path, rev: str) -> PinnedSource:
             parse_oid(commit_result.stdout),
             'ref',
             selector_name,
-            parse_oid(selector_result.stdout),
+            selector_oid,
         )
 
     commit_result = run_git(['rev-parse', '--verify', f'{rev}^{{commit}}'], cwd=root, check=False)
@@ -925,8 +937,8 @@ def validate_symlink_graph(snapshot: Collection[Entry]) -> None:
         snapshot: Exact source entries in path-byte order.
 
     Raises:
-        PubanonError: A symlink target is invalid, absolute, escaping, or
-            recursively unresolvable.
+        PubanonError: A target is invalid, absolute, escapes the snapshot or
+            passes through another symlink, even if the chain resolves.
     """
     symlink_paths = frozenset(
         '/'.join(path_portability_keys(entry.path))

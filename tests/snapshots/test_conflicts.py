@@ -1,3 +1,4 @@
+import errno
 import os
 import stat
 import tempfile
@@ -251,6 +252,7 @@ def test_export_installs_flushed_manifest_through_durable_replace(
         'unknown',
         'missing',
         'occupied',
+        'same-path',
         'duplicate',
         'traversal',
         'parent_symlink',
@@ -270,6 +272,7 @@ def test_invalid_resolution_preserves_store_and_export(tmp_path: Path, change: s
     actions = {'f': 'action = "keep"', 'g': 'action = "keep"'}
     action_overrides = {
         'occupied': 'rename = "stable"',
+        'same-path': 'rename = "f"',
         'duplicate': 'rename = "g"',
         'traversal': 'rename = "../escape"',
         'unknown': 'action = "guess"',
@@ -295,11 +298,14 @@ def test_invalid_resolution_preserves_store_and_export(tmp_path: Path, change: s
     elif change == 'missing':
         (directory / 'tree/f').unlink()
     manifest.write_text(text)
-    before = run_git(['show-ref'], cwd=store, check=False)
-    with pytest.raises(PubanonError):
+    run_git(['update-ref', 'refs/heads/main', pause.old], cwd=store)
+    before = run_git(['show-ref'], cwd=store)
+    with pytest.raises(PubanonError) as caught:
         read_resolutions(store, directory, pause)
+    if change == 'same-path':
+        assert 'keep' in caught.value.render()
     assert manifest.read_text() == text
-    assert run_git(['show-ref'], cwd=store, check=False) == before
+    assert run_git(['show-ref'], cwd=store) == before
     assert not (store / 'index').exists()
     if change == 'parent_symlink':
         assert (tmp_path / 'outside/chosen').read_bytes() == b'outside'
@@ -385,7 +391,7 @@ def test_open_directory_closes_descriptors_on_descent_failure(tmp_path: Path) ->
     ):
         _conflicts._open_directory(child / 'missing', trusted_parent=tmp_path)
     for descriptor in descriptors:
-        with pytest.raises(OSError, match='Bad file descriptor'):
+        with pytest.raises(OSError, check=lambda error: error.errno == errno.EBADF):
             os.fstat(descriptor)
 
 
@@ -609,12 +615,17 @@ def test_text_resolution_is_explicit_and_preserves_literal_bytes(tmp_path: Path)
     with pytest.raises(PubanonError, match='markers') as markers:
         read_resolutions(store, directory, pause)
     assert markers.value.fact == 'path: f'
-    (directory / 'tree/f').write_bytes(b'resolved\r\n\x80\n')
+    for marker in (b'<<<<<<< ours', b'>>>>>>> theirs'):
+        (directory / 'tree/f').write_bytes(b'text\n' + marker + b'\n')
+        with pytest.raises(PubanonError, match='markers'):
+            read_resolutions(store, directory, pause)
+    resolved = b'resolved\r\n============\n|||||||\n\x80\n'
+    (directory / 'tree/f').write_bytes(resolved)
     (directory / 'tree/stable').write_bytes(b'undeclared edit')
     (directory / 'tree/extra').write_bytes(b'undeclared addition')
     tree, decisions = read_resolutions(store, directory, pause)
     assert _files(store, tree) == {
-        'f': (0o100644, b'resolved\r\n\x80\n'),
+        'f': (0o100644, resolved),
         'stable': (0o100644, b'stable\n'),
     }
     assert [(item.paths, item.action) for item in decisions] == [(('f',), 'keep')]

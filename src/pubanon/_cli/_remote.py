@@ -60,6 +60,11 @@ def _report_resolved_page(ctx: _context.ProjectContext, record: _records.Candida
                 output(_releases.create_command(ctx.project.name, tag))
             else:
                 _releases.show_draft_guidance(ctx.project, draft=page.draft)
+                if record.replaces is not None and record.replace_scope != 'withdraw':
+                    output(
+                        'To update its notes from the corrected changelog: '
+                        + _releases.edit_command(ctx.project.name, tag)
+                    )
 
 
 def _report_store_repair(
@@ -123,6 +128,11 @@ def _verify_repo_settings(
 def package_watch(args: argparse.Namespace) -> None:
     """Wait for one selected package release.
 
+    Args:
+        args: Parsed `package watch` options for `project`. `version` selects a
+            published `X.Y.Z` release. The default is the highest numeric
+            version. `timeout` is a positive number of seconds.
+
     Raises:
         PubanonError: Configuration or package observation fails or reaches its
             timeout.
@@ -149,7 +159,7 @@ def publish_context(
         ctx: Loaded project context under its project lock.
         record: Retained candidate selected for publication.
         yes: Skip confirmation and require unattended-safe publication.
-        release_page: Invocation overrides, or None for configured defaults.
+        release_page: Invocation overrides, or `None` for configured defaults.
 
     Returns:
         Publication context retaining the supplied page bytes and paths.
@@ -167,13 +177,18 @@ def publish_context(
 def command_publish(args: argparse.Namespace) -> None:
     """Publish or resolve prepared history.
 
+    Args:
+        args: Parsed `publish` options for `project`. Use `resolve` without
+            page overrides. Otherwise select at most one of `release_page`,
+            `no_release_page` and `release_notes_file`. `yes` skips ordinary
+            confirmation only.
+
     Raises:
         PubanonError: Retained publication checks, transport, outcome
             resolution, or local finalization fails.
         OperationCanceled: An interactive decision is declined or the operation
             is canceled.
     """
-    page = cli_releases.page_request(args)
     paths = _config.derive_paths(os.environ)
     name = _context.project_name(paths, args.project)
     with _config.project_lock(paths, name):
@@ -181,12 +196,7 @@ def command_publish(args: argparse.Namespace) -> None:
         record = _records.load_candidate(paths, name)
         if record is None:
             raise PubanonError('no prepared snapshot is retained', recovery='pubanon prepare')
-        publication_context = publish_context(
-            ctx,
-            record,
-            yes=args.yes,
-            release_page=page,
-        )
+        publication_context = publish_context(ctx, record, yes=args.yes)
         if args.resolve:
             outcome = _publish.resolve(publication_context)
             if outcome == 'published':
@@ -212,7 +222,7 @@ def command_publish(args: argparse.Namespace) -> None:
                 next_action = _stage.candidate_next_action(
                     paths, ctx.global_config, ctx.project, retained
                 )
-            if record.replaces is None:
+            if record.replaces is None or record.replace_scope == 'withdraw':
                 print(f'{style("Details:")} snapshot commit {record.commit}')
             else:
                 print(
@@ -221,11 +231,17 @@ def command_publish(args: argparse.Namespace) -> None:
                 )
             next_step(next_action)
         else:
-            _publish.publish(publication_context)
+            _publish.publish(
+                publication_context, load_page_request=lambda: cli_releases.page_request(args)
+            )
 
 
 def repo_create(args: argparse.Namespace) -> None:
     """Create and verify the configured host repository.
+
+    Args:
+        args: Parsed `repo create` options for `project`. `yes` approves
+            creating a missing repository without prompting.
 
     Raises:
         PubanonError: Configuration or host checks fail, or creation cannot be
@@ -247,6 +263,10 @@ def repo_create(args: argparse.Namespace) -> None:
 
 def repo_restore(args: argparse.Namespace) -> None:
     """Restore GitHub or the local saved publication history.
+
+    Args:
+        args: Parsed `repo restore` options for `project`. `to` selects the
+            `local` or `remote` destination. `yes` skips ordinary confirmation.
 
     Raises:
         PubanonError: Local or remote history cannot be verified or restored.
@@ -298,6 +318,10 @@ def repo_restore(args: argparse.Namespace) -> None:
 def repo_reveal(args: argparse.Namespace) -> None:
     """Reveal or reverify the configured host repository.
 
+    Args:
+        args: Parsed `repo reveal` options. `project` selects the repository
+            whose visibility to verify or change.
+
     Raises:
         PubanonError: Configuration, disclosure checks, or host reveal cannot
             be completed.
@@ -313,6 +337,11 @@ def repo_reveal(args: argparse.Namespace) -> None:
 
 def repo_watch(args: argparse.Namespace) -> None:
     """Wait for required CI checks on published main or an exact tag.
+
+    Args:
+        args: Parsed `repo watch` options for `project`. Supply `version` as
+            `X.Y.Z` to select `vX.Y.Z` instead of published `main`. `timeout`
+            is a positive number of seconds.
 
     Raises:
         PubanonError: Configuration or required CI observation fails or reaches
@@ -335,6 +364,10 @@ def repo_watch(args: argparse.Namespace) -> None:
 def stage_delete(args: argparse.Namespace) -> None:
     """Delete the configured private staging repository under the project lock.
 
+    Args:
+        args: Parsed `stage delete` options for `project`. `yes` skips
+            confirmation of repository deletion.
+
     Raises:
         PubanonError: Staging ownership, host deletion, read-back, or local
             cleanup fails.
@@ -351,6 +384,10 @@ def stage_delete(args: argparse.Namespace) -> None:
 def stage_forget(args: argparse.Namespace) -> None:
     """Forget local staging tracking under the project lock.
 
+    Args:
+        args: Parsed `stage forget` options for `project`. `yes` skips
+            confirmation of local tracking removal.
+
     Raises:
         PubanonError: Configuration or removal of local staging tracking fails.
         OperationCanceled: An interactive decision is declined or the operation
@@ -365,6 +402,11 @@ def stage_forget(args: argparse.Namespace) -> None:
 
 def stage_push(args: argparse.Namespace) -> None:
     """Push one retained snapshot to the staging repository.
+
+    Args:
+        args: Parsed `stage push` options for `project`. `full_tests` and
+            `hosted` require a connected workflow. `yes` approves the push but
+            cannot approve first-use repository creation.
 
     Raises:
         PubanonError: Preparation, staging checks, transport, read-back, or a
@@ -386,7 +428,14 @@ def stage_push(args: argparse.Namespace) -> None:
 
 
 def stage_repair(args: argparse.Namespace) -> None:
-    """Repair staging tracking under the project lock.
+    """Reconnect local tracking to a recognized staging commit.
+
+    Repair can set the host default branch to `main`. That change can persist
+    if local recording fails.
+
+    Args:
+        args: Parsed `stage repair` options for `project`. `yes` approves the
+            previewed repair without prompting.
 
     Raises:
         PubanonError: Current staging facts cannot support repair, or repair
@@ -404,6 +453,10 @@ def stage_repair(args: argparse.Namespace) -> None:
 def stage_status(args: argparse.Namespace) -> None:
     """Report staging facts, tracking, and exact snapshot checks.
 
+    Args:
+        args: Parsed `stage status` options. `project` selects the staging
+            configuration and local tracking record.
+
     Raises:
         PubanonError: Configuration, retained tracking, host facts, or required
             checks are unacceptable.
@@ -417,6 +470,10 @@ def stage_status(args: argparse.Namespace) -> None:
 
 def stage_watch(args: argparse.Namespace) -> None:
     """Wait for required CI checks on the recorded staged snapshot.
+
+    Args:
+        args: Parsed `stage watch` options for `project`. `timeout` is a
+            positive number of seconds for the recorded staged commit.
 
     Raises:
         PubanonError: Configuration or staged CI observation fails or reaches
@@ -438,6 +495,10 @@ def stage_watch(args: argparse.Namespace) -> None:
 
 def verify_repo(args: argparse.Namespace) -> None:
     """Compare host repository facts with the local publication expectation.
+
+    Args:
+        args: Parsed `repo verify` options. `project` selects the destination
+            and local publication history to compare.
 
     Raises:
         PubanonError: Configuration or the comparison of saved and hosted

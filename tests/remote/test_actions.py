@@ -239,124 +239,12 @@ def test_check_reads_every_log_and_reports_a_clean_row(
     assert host.account_checks == 0
 
 
-@pytest.mark.parametrize('failure', ['running', 'empty log', 'changed'])
-def test_check_recovery_names_the_command_that_reruns_it(host: _Host, failure: str) -> None:
-    host.runs = [(_run(status='in_progress' if failure == 'running' else 'completed'),)]
-    if failure == 'changed':
-        host.runs.append((_run(attempt=2),))
-    host.jobs = {_RUN: (_job(1),)}
-    host.logs = {1: b'' if failure == 'empty log' else b'ok\n'}
-
-    with pytest.raises(PubanonError) as error:
-        _actions.check(_COORDINATES, _ACCOUNT, _RULES, command='pubanon audit --remote')
-
-    assert (error.value.recovery or '').endswith('rerun pubanon audit --remote')
-
-
-@pytest.mark.parametrize(
-    'sequence',
-    [
-        pytest.param(b'\x1b(B\x1b[m', id='xterm-reset'),
-        pytest.param(b'\x1b$(B', id='multiple-intermediates'),
-        pytest.param(b'\x1b[31m', id='csi'),
-        pytest.param(b'\x1b]0;hidden\x07', id='osc-bel'),
-        pytest.param(b'\x1b]0;hidden\x1b\\', id='osc-st'),
-        pytest.param(b'\x1bPhidden\x1b\\', id='dcs'),
-        pytest.param(b'\x1bXhidden\x1b\\', id='sos'),
-        pytest.param(b'\x1b^hidden\x1b\\', id='pm'),
-        pytest.param(b'\x1b_hidden\x1b\\', id='apc'),
-    ],
-)
-def test_check_matches_terms_split_by_terminal_sequences(
-    configs: tuple[GlobalConfig, ProjectConfig],
-    host: _Host,
-    capsys: pytest.CaptureFixture[str],
-    sequence: bytes,
-) -> None:
-    host.runs = [(_run(),)]
-    host.jobs = {_RUN: (_job(1),)}
-    host.logs = {1: b'private log prefix\nte' + sequence + b'rm-a private log suffix\n'}
-
-    with verbose_context(enabled=True), color_context('never'):
-        review = _actions.check(_COORDINATES, _ACCOUNT, _RULES)
-        summary = _actions._summary(review, configs, ())
-
-    assert [(item.job, item.hit.term, item.lines) for item in review.findings] == [
-        (1, 'term-a', (2,)),
-    ]
-    assert '      Log lines: 2' in summary
-    rendered = '\n'.join(summary) + capsys.readouterr().out
-    assert 'private log' not in rendered
-    assert 'hidden' not in rendered
-    assert '\x1b' not in rendered
-
-
-@pytest.mark.parametrize('status', ['requested', 'queued', 'pending', 'waiting', 'in_progress'])
-def test_check_refuses_unfinished_runs_before_reading_logs(host: _Host, status: str) -> None:
-    host.runs = [(_run(status=status),)]
-    host.jobs = {_RUN: (_job(1),)}
-
-    with pytest.raises(PubanonError, match='workflow runs are still running') as error:
-        _actions.check(_COORDINATES, _ACCOUNT, _RULES)
-
-    assert error.value.recovery is not None
-    assert 'wait for them to finish' in error.value.recovery
-    assert 'pubanon repo reveal' in error.value.recovery
-    assert host.log_calls == []
-
-
-@pytest.mark.parametrize(
-    'failure', ['read fails', 'different job', 'different runner', 'account changed']
-)
-def test_check_refuses_an_api_404_without_evidence_that_the_log_is_gone(
-    host: _Host, failure: str
-) -> None:
-    host.runs = [(_run(),)]
-    host.jobs = {_RUN: (_job(1),)}
-    host.logs = {1: 'api-404'}
-    if failure == 'read fails':
-        host.reads[1] = PubanonError('invalid workflow job response')
-    elif failure == 'different job':
-        host.reads[1] = _job(1, attempt=2)
-    elif failure == 'different runner':
-        host.reads[1] = _job(1)._replace(runner_id=6)
-    else:
-        host.account = 'other-account'
-
-    with pytest.raises(PubanonError) as error:
-        _actions.check(_COORDINATES, _ACCOUNT, _RULES)
-
-    if failure == 'account changed':
-        assert str(error.value) == 'authenticated account does not match configuration'
-    else:
-        assert str(error.value) == 'cannot check Actions logs'
-        assert error.value.fact == 'job 1: GitHub did not confirm that its log is gone'
-
-
 def test_check_reports_none_without_jobs(host: _Host, capsys: pytest.CaptureFixture[str]) -> None:
     review = _actions.check(_COORDINATES, _ACCOUNT, _RULES)
 
     assert _actions.row(review) == 'none'
     assert capsys.readouterr().out == ''
     assert host.log_calls == []
-
-
-@pytest.mark.parametrize(
-    ('log', 'reason'),
-    [(b'', 'GitHub returned an empty log'), ('storage-404', 'its log is not available yet')],
-)
-def test_check_requires_a_log_from_every_job_that_ran(
-    host: _Host, log: bytes | _LogAbsence, reason: str
-) -> None:
-    host.runs = [(_run(),)]
-    host.jobs = {_RUN: (_job(1),)}
-    host.logs = {1: log}
-
-    with pytest.raises(PubanonError, match='cannot check Actions logs') as error:
-        _actions.check(_COORDINATES, _ACCOUNT, _RULES)
-
-    assert error.value.fact == f'job 1: {reason}'
-    assert error.value.recovery == 'rerun pubanon repo reveal'
 
 
 def test_check_stops_when_runs_change_while_reading(host: _Host) -> None:
@@ -502,8 +390,8 @@ def test_decide_says_details_remain_when_deleting_logs(
     _actions.decide(review, configs, (), _ACCOUNT, already_public=False)
 
     rendered = capsys.readouterr().out
-    assert 'Run and runner details stay' in rendered
-    assert 'deleting logs cannot remove them' in rendered
+    assert 'Run details, job names and runner details stay' in rendered
+    assert 'Deleting logs cannot remove them' in rendered
 
 
 def test_decide_without_findings_asks_nothing(
@@ -513,6 +401,131 @@ def test_decide_without_findings_asks_nothing(
 
     assert _actions.decide(review, configs, (), _ACCOUNT, already_public=False) == ()
     assert host.deleted == []
+
+
+@pytest.mark.parametrize('ran', [False, True])
+def test_job_name_match_counts_as_retained_metadata(host: _Host, *, ran: bool) -> None:
+    host.runs = [(_run(),)]
+    host.jobs = {_RUN: (_job(1, name='test term-a', ran=ran),)}
+    host.logs = {1: b'clean' if ran else 'storage-404'}
+
+    review = _actions.check(_COORDINATES, _ACCOUNT, _RULES)
+
+    assert [(item.location, item.job, item.hit.term) for item in review.findings] == [
+        ('job name: test term-a', None, 'term-a'),
+    ]
+
+
+@pytest.mark.parametrize('failure', ['running', 'empty log', 'changed'])
+def test_check_recovery_names_the_command_that_reruns_it(host: _Host, failure: str) -> None:
+    host.runs = [(_run(status='in_progress' if failure == 'running' else 'completed'),)]
+    if failure == 'changed':
+        host.runs.append((_run(attempt=2),))
+    host.jobs = {_RUN: (_job(1),)}
+    host.logs = {1: b'' if failure == 'empty log' else b'ok\n'}
+
+    with pytest.raises(PubanonError) as error:
+        _actions.check(_COORDINATES, _ACCOUNT, _RULES, command='pubanon audit --remote')
+
+    assert (error.value.recovery or '').endswith('rerun pubanon audit --remote')
+
+
+@pytest.mark.parametrize(
+    'sequence',
+    [
+        pytest.param(b'\x1b(B\x1b[m', id='xterm-reset'),
+        pytest.param(b'\x1b$(B', id='multiple-intermediates'),
+        pytest.param(b'\x1b[31m', id='csi'),
+        pytest.param(b'\x1b]0;hidden\x07', id='osc-bel'),
+        pytest.param(b'\x1b]0;hidden\x1b\\', id='osc-st'),
+        pytest.param(b'\x1bPhidden\x1b\\', id='dcs'),
+        pytest.param(b'\x1bXhidden\x1b\\', id='sos'),
+        pytest.param(b'\x1b^hidden\x1b\\', id='pm'),
+        pytest.param(b'\x1b_hidden\x1b\\', id='apc'),
+    ],
+)
+def test_check_matches_terms_split_by_terminal_sequences(
+    configs: tuple[GlobalConfig, ProjectConfig],
+    host: _Host,
+    capsys: pytest.CaptureFixture[str],
+    sequence: bytes,
+) -> None:
+    host.runs = [(_run(),)]
+    host.jobs = {_RUN: (_job(1),)}
+    host.logs = {1: b'private log prefix\nte' + sequence + b'rm-a private log suffix\n'}
+
+    with verbose_context(enabled=True), color_context('never'):
+        review = _actions.check(_COORDINATES, _ACCOUNT, _RULES)
+        summary = _actions._summary(review, configs, ())
+
+    assert [(item.job, item.hit.term, item.lines) for item in review.findings] == [
+        (1, 'term-a', (2,)),
+    ]
+    assert '      Log lines: 2' in summary
+    rendered = '\n'.join(summary) + capsys.readouterr().out
+    assert 'private log' not in rendered
+    assert 'hidden' not in rendered
+    assert '\x1b' not in rendered
+
+
+@pytest.mark.parametrize('status', ['requested', 'queued', 'pending', 'waiting', 'in_progress'])
+def test_check_refuses_unfinished_runs_before_reading_logs(host: _Host, status: str) -> None:
+    host.runs = [(_run(status=status),)]
+    host.jobs = {_RUN: (_job(1),)}
+
+    with pytest.raises(PubanonError, match='workflow runs are still running') as error:
+        _actions.check(_COORDINATES, _ACCOUNT, _RULES)
+
+    assert error.value.recovery is not None
+    assert 'wait for them to finish' in error.value.recovery
+    assert 'pubanon repo reveal' in error.value.recovery
+    assert host.log_calls == []
+
+
+@pytest.mark.parametrize(
+    'failure', ['read fails', 'different job', 'different runner', 'account changed']
+)
+def test_check_refuses_an_api_404_without_evidence_that_the_log_is_gone(
+    host: _Host, failure: str
+) -> None:
+    host.runs = [(_run(),)]
+    host.jobs = {_RUN: (_job(1),)}
+    host.logs = {1: 'api-404'}
+    if failure == 'read fails':
+        host.reads[1] = PubanonError('invalid workflow job response')
+    elif failure == 'different job':
+        host.reads[1] = _job(1, attempt=2)
+    elif failure == 'different runner':
+        host.reads[1] = _job(1)._replace(runner_id=6)
+    else:
+        host.account = 'other-account'
+
+    with pytest.raises(PubanonError) as error:
+        _actions.check(_COORDINATES, _ACCOUNT, _RULES)
+
+    if failure == 'account changed':
+        assert str(error.value) == 'authenticated account does not match configuration'
+    else:
+        assert str(error.value) == 'cannot check Actions logs'
+        assert error.value.fact == 'job 1: GitHub did not confirm that its log is gone'
+
+
+@pytest.mark.parametrize(
+    ('log', 'reason'),
+    [(b'', 'GitHub returned an empty log'), ('storage-404', 'its log is not available yet')],
+)
+def test_check_requires_a_log_from_every_job_that_ran(
+    host: _Host, log: bytes | _LogAbsence, reason: str
+) -> None:
+    host.runs = [(_run(),)]
+    host.jobs = {_RUN: (_job(1),)}
+    host.logs = {1: log}
+
+    with pytest.raises(PubanonError, match='cannot check Actions logs') as error:
+        _actions.check(_COORDINATES, _ACCOUNT, _RULES)
+
+    assert error.value.fact == f'job 1: {reason}'
+    assert error.value.recovery == 'rerun pubanon repo reveal'
 
 
 def test_offer_log_deletion_asks_nothing_when_only_details_match(
@@ -932,14 +945,14 @@ def test_summary_groups_by_run_oldest_first_and_labels_attempts(
         lines = _actions._summary(review, configs, ())
 
     assert lines == [
-        'Sensitive terms in Actions logs: 1 term in 3 locations',
+        'Sensitive terms in Actions logs and metadata: 1 term in 3 locations',
         f'  Run {_RUN}, CI on push, commit aaaaaaaaaaaa, 2026-09-21:',
         '    job lint (attempt 1)  term-a',
         '    job lint (attempt 2)  term-a',
         '  Run 40000000002, CI on push, commit aaaaaaaaaaaa, 2026-09-22:',
         '    run details           term-a',
         '  Rules: global sensitive_terms entry 1',
-        'Policy terms in Actions logs: 1 term in 1 location',
+        'Policy terms in Actions logs and metadata: 1 term in 1 location',
         f'  Run {_RUN}, CI on push, commit aaaaaaaaaaaa, 2026-09-21:',
         '    job lint (attempt 2)  style-term',
         '  Rules: project hygiene_terms entry 1',
